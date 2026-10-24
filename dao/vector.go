@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	chroma "github.com/amikos-tech/chroma-go/pkg/api/v2"
-	"github.com/amikos-tech/chroma-go/pkg/embeddings"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/vector"
 )
@@ -24,6 +22,7 @@ const (
 	VectorMetadataKeySourceID = "source_id"
 )
 
+// SearchResult 向量相似度检索命中结果
 type SearchResult struct {
 	Question   string
 	Answer     string
@@ -52,40 +51,35 @@ func (d *VectorDB) BatchUpsert(ctx context.Context, documents []vector.Document)
 	return len(documents), nil
 }
 
-// 清理已被删除的旧关键字
+// PruneStale 清理已被删除的旧关键字
 func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, error) {
 	if global.VectorDB == nil {
 		return 0, fmt.Errorf("向量数据库客户端未初始化")
 	}
 
-	col, err := global.VectorDB.GetOrCreateCollection(ctx, d.CollectionName)
-	if err != nil {
-		return 0, fmt.Errorf("获取向量集合 '%s' 失败: %w", d.CollectionName, err)
-	}
-
-	results, err := col.Get(ctx, chroma.WithIncludeGet(chroma.IncludeURIs))
+	// 1. 获取集合内所有的向量ID
+	existingIDs, err := global.VectorDB.GetAllIDs(ctx, d.CollectionName)
 	if err != nil {
 		return 0, fmt.Errorf("从向量数据库获取所有文档ID失败: %w", err)
 	}
 
-	existingIDs := results.GetIDs()
 	if len(existingIDs) == 0 {
 		return 0, nil
 	}
 
+	// 2. 将有效活跃ID构建为集合，便于 O(1) 检索
 	activeIDSet := make(map[string]struct{}, len(activeIDs))
 	for _, id := range activeIDs {
 		activeIDSet[id] = struct{}{}
 	}
 
-	var staleIDs []chroma.DocumentID
+	// 3. 筛选出不在活跃列表中的废弃同前缀业务数据
+	var staleIDs []string
 	for _, id := range existingIDs {
-		idStr := string(id)
-		if !strings.HasPrefix(idStr, CannedResponseVectorIDPrefix) {
-			continue
-		}
-		if _, ok := activeIDSet[idStr]; !ok {
-			staleIDs = append(staleIDs, id)
+		if strings.HasPrefix(id, CannedResponseVectorIDPrefix) {
+			if _, ok := activeIDSet[id]; !ok {
+				staleIDs = append(staleIDs, id)
+			}
 		}
 	}
 
@@ -93,12 +87,8 @@ func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, err
 		return 0, nil
 	}
 
-	err = col.Delete(ctx, chroma.WithIDsDelete(staleIDs...))
-	if err != nil {
-		return 0, fmt.Errorf("从向量数据库删除过期条目失败: %w", err)
-	}
-
-	return len(staleIDs), nil
+	// 4. 批量清除过期文档
+	return global.VectorDB.DeleteByIDs(ctx, d.CollectionName, staleIDs)
 }
 
 // Search 根据查询文本从向量数据库中获取最相似的内容
@@ -107,26 +97,11 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK in
 		return nil, fmt.Errorf("向量数据库客户端未初始化")
 	}
 
-	// 1. 获取集合
-	col, err := global.VectorDB.GetOrCreateCollection(ctx, d.CollectionName)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("获取向量集合 '%s' 失败: %w", d.CollectionName, err)
-	}
-
-	if topK == 0 {
+	if topK <= 0 {
 		topK = 1
 	}
 
-	// 2. 执行向量查询
-	qr, err := col.Query(
-		ctx,
-		chroma.WithQueryEmbeddings(embeddings.NewEmbeddingFromFloat32(queryEmbedding)),
-		chroma.WithNResults(topK),
-		chroma.WithInclude(chroma.IncludeMetadatas, chroma.IncludeDistances),
-	)
+	res, err := global.VectorDB.Search(ctx, d.CollectionName, queryEmbedding, topK)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -134,61 +109,36 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK in
 		return nil, fmt.Errorf("在向量数据库中查询失败: %w", err)
 	}
 
-	// 3. 解析并返回结果
-	if qr.CountGroups() == 0 {
+	if len(res) == 0 {
 		return nil, sql.ErrNoRows
 	}
 
-	distancesGroups := qr.GetDistancesGroups()
-	metadatasGroups := qr.GetMetadatasGroups()
-
-	// 查询结果按查询向量分组，每组内的结果数量由 WithNResults 决定
-	if len(distancesGroups) < 1 || len(metadatasGroups) < 1 {
-		return nil, sql.ErrNoRows
-	}
-
-	distances := distancesGroups[0]
-	metadatas := metadatasGroups[0]
-
-	if len(distances) == 0 || len(metadatas) == 0 {
-		return nil, sql.ErrNoRows
-	}
-
+	// 解析元数据并组装检索结果
 	var results []SearchResult
-	for i := range distances {
-		distance := distances[i]
-		metadata := metadatas[i]
+	for _, item := range res {
+		answer, _ := item.Metadata[VectorMetadataKeyAnswer].(string)
+		question, _ := item.Metadata[VectorMetadataKeyQuestion].(string)
 
-		answer, ok := metadata.GetString(VectorMetadataKeyAnswer)
-		if !ok {
-			global.Log.Warnf("无法从元数据中解析回答: %v", metadata)
+		// 兼容不同驱动(如Qdrant和Chroma)反序列化出来的数值类型
+		var sourceID int64
+		switch v := item.Metadata[VectorMetadataKeySourceID].(type) {
+		case float64:
+			sourceID = int64(v)
+		case int:
+			sourceID = int64(v)
+		case int64:
+			sourceID = v
+		}
+
+		if answer == "" {
+			global.Log.Warnf("无法从元数据中解析回答: %v", item.Metadata)
 			continue
 		}
-
-		question, ok := metadata.GetString(VectorMetadataKeyQuestion)
-		if !ok {
-			global.Log.Warnf("无法从元数据中解析问题: %v", metadata)
-			// 即使没有问题，答案本身仍然有用，因此不 'continue'
-			question = ""
-		}
-
-		var sourceID int64
-		sourceIDFloat, ok := metadata.GetFloat(VectorMetadataKeySourceID)
-		if !ok {
-			global.Log.Warnf("无法从元数据中解析 source_id: %v", metadata)
-			// 同样，不中断流程
-		} else {
-			sourceID = int64(sourceIDFloat)
-		}
-
-		// Chroma返回的是距离（如L2距离），值越小越相似。
-		// 将其转换为一个0到1之间的相似度分数，值越大越相似。
-		similarity := float32(1.0 / (1.0 + distance))
 
 		results = append(results, SearchResult{
 			Question:   question,
 			Answer:     answer,
-			Similarity: similarity,
+			Similarity: item.Similarity,
 			SourceID:   sourceID,
 		})
 	}
@@ -200,6 +150,7 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK in
 	return results, nil
 }
 
+// DeleteByIDs 根据ID列表批量删除向量数据
 func (d *VectorDB) DeleteByIDs(ctx context.Context, ids []string) (int, error) {
 	if global.VectorDB == nil {
 		return 0, fmt.Errorf("向量数据库客户端未初始化")

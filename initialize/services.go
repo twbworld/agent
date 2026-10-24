@@ -286,8 +286,7 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 		global.VectorDB = nil
 		return nil
 	}
-
-	client, err := vector.NewChromaClient(
+	client, err := vector.NewQdrantClient(
 		global.Config().VectorDB.Url,
 		global.Config().VectorDB.Auth,
 	)

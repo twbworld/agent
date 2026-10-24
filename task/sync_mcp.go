@@ -32,14 +32,12 @@ func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string
 		cfg, ok := mcpConfigs[targetMCPName]
 		if !ok {
 			err := fmt.Errorf("未在配置中找到名为 '%s' 的MCP服务,刷新操作已中止", targetMCPName)
-			global.Log.Warn(err)
 			return err
 		}
 
 		global.Log.Infof("开始刷新MCP服务 '%s' 的能力...", targetMCPName)
 		if err := global.MCPService.AddOrUpdateClient(ctx, targetMCPName, cfg); err != nil {
 			finalError := fmt.Errorf("刷新MCP '%s' 能力时发生错误: %w", targetMCPName, err)
-			global.Log.Warn(finalError)
 			return finalError
 		}
 		global.Log.Infof("MCP服务 '%s' 的能力刷新完成", targetMCPName)
@@ -82,7 +80,6 @@ func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string
 			combinedErr.WriteString("; ")
 		}
 		finalError := fmt.Errorf("刷新MCP能力时发生错误: %s", strings.TrimRight(combinedErr.String(), "; "))
-		global.Log.Error(finalError)
 		return finalError
 	}
 

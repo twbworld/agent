@@ -148,7 +148,6 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 		g.Go(func() error {
 			details, err := s.getUserDetails(gCtx, clientName, userID)
 			if err != nil {
-				global.Log.Errorf("%v", err)
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -164,7 +163,6 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 		g.Go(func() error {
 			details, err := s.getOrderList(gCtx, clientName, userID)
 			if err != nil {
-				global.Log.Errorf("%v", err)
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -190,7 +188,6 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 						"id":     goodsID,
 					}
 				} else {
-					global.Log.Errorf("%v", err)
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -210,7 +207,6 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 		g.Go(func() error {
 			details, err := s.getOrderDetails(gCtx, clientName, orderID)
 			if err != nil {
-				global.Log.Errorf("%v", err)
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err

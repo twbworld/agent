@@ -291,8 +291,7 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 		global.Config().VectorDB.Auth,
 	)
 	if err != nil {
-		global.Log.Warnf("VectorDB客户端创建失败: %v", err)
-		return err
+		return fmt.Errorf("VectorDB客户端创建失败: %v", err)
 	}
 
 	// 通过心跳检测验证与VectorDB服务的连接
@@ -374,8 +373,7 @@ func (i *Initializer) initStorage(ctx context.Context) error {
 	// 传递全局时区信息给Storage客户端
 	client, err := storage.NewOSSClient(cfg, global.Tz)
 	if err != nil {
-		global.Log.Warnf("Storage服务初始化失败: %v", err)
-		return err
+		return fmt.Errorf("Storage服务初始化失败: %v", err)
 	}
 
 	global.StorageService = client

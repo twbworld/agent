@@ -57,8 +57,7 @@ type client struct {
 // NewClient 创建一个新的Redis客户端实例
 func NewClient(ctx context.Context, addr, password string, db int, log *logrus.Logger) (*client, error) {
 	if addr == "" {
-		log.Warnln("redis服务未启动: 配置为空")
-		return nil, fmt.Errorf("redis配置为空")
+		return nil, fmt.Errorf("redis服务未启动: redis配置为空")
 	}
 
 	if _, _, err := net.SplitHostPort(addr); err != nil {

@@ -1,4 +1,3 @@
-重复记录日志
 docker-composer.yaml
 test文件
 改README.md
@@ -30,8 +29,7 @@ test文件
 为了打造更加稳定、可扩展的 AI 架构，项目未来的核心演进计划如下：
 
 - [ ] **上 `cloudwego/eino`：Graph 编排 + 干掉手写 ReAct**
-      去掉 `for` 循环调 Tool 了，直接全量切字节开源的 Eino：
-    - 引入 Eino 的 openai.NewChatModel 和 tool 组件，把底层 LLM 调用和工具定义切过去。
+    - 引入 `cloudwego/eino` 的 openai.NewChatModel 和 tool 组件，把底层 LLM 调用和工具定义切过去。
     - 用 ChatModelAgent 替换 ChatAuto，把转人工终止逻辑通过 ReturnDirectly + 中间件承载。
 
 ## 📂 项目结构

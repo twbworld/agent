@@ -1,7 +1,4 @@
-global/global.go下CannedResponsesMap/TaskInfo/ActiveTasksMap
-model/common/llm.go下GetUserParams
-重新分析context.Context
-处理启动时信息过多
+docker-composer.yaml
 test文件
 格式化/升级go
 
@@ -29,19 +26,16 @@ test文件
 
 为了打造更加稳定、可扩展的 AI 架构，项目未来的核心演进计划如下：
 
-- [ ] **拆掉 Chatwoot 硬编码（干掉 chat.go 里的面条代码）**
-      把 `controller/user/chat.go` 彻底重构。输入输出全走一套标准的 `Channel` 接口，Chatwoot 只是其中一个下游适配器，后面想接飞书、企微或者网页端直接 plug-in 进来就行，Controller 层只留纯粹的路由分发。
+- [ ] **干掉 ChromaDB，切 Qdrant / Milvus**
+      Chroma 的 Go SDK 谁用谁知道（为了绕过 onnxruntime 搞了一堆 NoOp hack）。直接切纯 Go/gRPC 支持更好的 Qdrant 或 Milvus，彻底拔掉 CGO 隐患，还能把标量过滤和并发检索性能提上去。
+
+- [ ] **跟进 MCP 2.0 新特性**
+      把 `internal/mcp` 升级下，适配最新的无状态 (Stateless HTTP) 规范，省得每次调工具还得搞一次握手建立 session，顺手把长耗时任务 (Tasks) 的异步回调也支持了。
 
 - [ ] **上 `cloudwego/eino`：Graph 编排 + 干掉手写 ReAct**
       去掉 `for` 循环调 Tool 了，直接全量切字节开源的 Eino：
     - 用 Eino 的 `StateGraph` 把“查缓存 -> 向量检索 -> 小模型分诊 -> ReAct 兜底”串成标准的工作流图。
     - 用 Eino 自带的 `ChatModelAgent` 和 `Interrupt` 搞定人工接管和断点恢复，别再自己用 Context 和 Goroutine 各种硬 cancel 擦屁股了。
-
-- [ ] **跟进 MCP 2.0 新特性**
-      把 `internal/mcp` 升级下，适配最新的无状态 (Stateless HTTP) 规范，省得每次调工具还得搞一次握手建立 session，顺手把长耗时任务 (Tasks) 的异步回调也支持了。
-
-- [ ] **干掉 ChromaDB，切 Qdrant / Milvus**
-      Chroma 的 Go SDK 谁用谁知道（为了绕过 onnxruntime 搞了一堆 NoOp hack）。直接切纯 Go/gRPC 支持更好的 Qdrant 或 Milvus，彻底拔掉 CGO 隐患，还能把标量过滤和并发检索性能提上去。
 
 ## 📂 项目结构
 

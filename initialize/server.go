@@ -31,7 +31,7 @@ func Start(initCtx context.Context, initializer *Initializer, taskManager *task.
 	initializer.loadData(initCtx, taskManager)
 
 	service.Common = common.NewServiceGroup()
-	service.User = user.NewServiceGroup()
+	service.User = user.NewServiceGroup(service.Common.AsyncService)
 	service.Admin = admin.NewServiceGroup(taskManager, service.Common.AsyncService, global.Notifier)
 
 	initializer.InitGinLog()

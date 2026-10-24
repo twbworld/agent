@@ -61,6 +61,58 @@ func (t *transportWithAuth) RoundTrip(req *http.Request) (*http.Response, error)
 	return t.RoundTripper.RoundTrip(req2)
 }
 
+// toolCallMetricsMiddleware 统一监控并记录 tools/call 的耗时、错误与大小
+func (c *client) toolCallMetricsMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	const slowThreshold = 3 * time.Second
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if method != "tools/call" {
+			return next(ctx, method, req)
+		}
+
+		toolName := "unknown"
+		if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
+			toolName = callReq.Params.Name
+		}
+
+		start := time.Now()
+		res, err := next(ctx, method, req)
+		elapsed := time.Since(start)
+
+		if err != nil {
+			c.log.WithError(err).Warnf("[MCP指标] 工具 [%s] 传输失败, 耗时: %v", toolName, elapsed)
+			return res, err
+		}
+
+		var size int
+		var isError bool
+		if callRes, ok := res.(*mcp.CallToolResult); ok {
+			isError = callRes.IsError
+			// 优先计算 StructuredContent 字节数，回退计算 TextContent
+			if callRes.StructuredContent != nil {
+				if b, e := json.Marshal(callRes.StructuredContent); e == nil {
+					size = len(b)
+				}
+			} else {
+				for _, content := range callRes.Content {
+					if text, ok := content.(*mcp.TextContent); ok {
+						size += len(text.Text)
+					}
+				}
+			}
+		}
+
+		if isError {
+			c.log.Warnf("[MCP指标] 工具 [%s] 响应业务错误, 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
+		} else if elapsed > slowThreshold {
+			c.log.Warnf("[MCP指标] 工具 [%s] 调用耗时过长(慢调用), 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
+		} else {
+			c.log.Debugf("[MCP指标] 工具 [%s] 调用完成, 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
+		}
+
+		return res, nil
+	}
+}
+
 // NewClient 创建并初始化一个新的MCP服务客户端
 func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP, appVersion, projectName string) (Service, error) {
 	c := &client{
@@ -95,11 +147,15 @@ func (c *client) AddOrUpdateClient(ctx context.Context, name string, cfg config.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 更新客户端和配置缓存
-	c.clients[name] = mcp.NewClient(&mcp.Implementation{Name: c.projectName, Version: c.appVersion}, nil)
+	// 1. 初始化客户端并挂载中间件 (Client 侧 tools/call 出站请求必须注册至 SendingMiddleware)
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: c.projectName, Version: c.appVersion}, nil)
+	mcpClient.AddSendingMiddleware(c.toolCallMetricsMiddleware)
+	mcpClient.AddReceivingMiddleware(c.toolCallMetricsMiddleware)
+
+	c.clients[name] = mcpClient
 	c.configs[name] = cfg
 
-	// 为一次性工具发现操作配置transport
+	// 2. 为一次性工具发现配置无状态 Streamable HTTP Transport
 	httpClient := &http.Client{
 		Transport: &transportWithAuth{
 			RoundTripper: http.DefaultTransport,
@@ -107,8 +163,10 @@ func (c *client) AddOrUpdateClient(ctx context.Context, name string, cfg config.
 		},
 	}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:   cfg.Url,
-		HTTPClient: httpClient,
+		Endpoint:             cfg.Url,
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true, // MCP2.0 2026-07-28规范无状态模式，跳过独立SSE流
+		MaxRetries:           -1,   // MCP2.0 2026-07-28规范无状态模式：禁用重试
 	}
 
 	// 使用带超时的上下文执行一次性连接
@@ -117,13 +175,12 @@ func (c *client) AddOrUpdateClient(ctx context.Context, name string, cfg config.
 
 	session, err := c.clients[name].Connect(connCtx, transport, nil)
 	if err != nil {
-		delete(c.tools, name)// 确保没有旧的工具信息
+		delete(c.tools, name) // 确保没有旧的工具信息
 		return fmt.Errorf("连接失败: %w", err)
 	}
 	defer session.Close()
 
 	loadedTools := make(map[string]mcp.Tool)
-	//发现并缓存tool; 除了Tool, 还有resource和prompt,三大顶层数据
 	for tool, err := range session.Tools(connCtx, nil) {
 		if err != nil {
 			delete(c.tools, name)
@@ -298,7 +355,7 @@ func (c *client) ExecuteTool(ctx context.Context, clientName string, toolName st
 		}
 	}
 
-	// 为本次调用配置transport
+	// 为本次调用配置无状态 Streamable HTTP Transport
 	httpClient := &http.Client{
 		Transport: &transportWithAuth{
 			RoundTripper: http.DefaultTransport,
@@ -306,8 +363,10 @@ func (c *client) ExecuteTool(ctx context.Context, clientName string, toolName st
 		},
 	}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:   cfg.Url,
-		HTTPClient: httpClient,
+		Endpoint:             cfg.Url,
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true, // MCP2.0 2026-07-28规范无状态模式，跳过独立SSE流
+		MaxRetries:           -1,   // MCP2.0 2026-07-28规范无状态模式：禁用重试
 	}
 
 	// 按需执行 连接-调用-关闭
@@ -370,6 +429,14 @@ func (c *client) ExecuteTool(ctx context.Context, clientName string, toolName st
 		return "", fmt.Errorf("[工具响应错误] 未知错误")
 	}
 
+	// MCP2.0 2026-07-28规范: 优先读取 StructuredContent，兼容服务端 outputSchema
+	if res.StructuredContent != nil {
+		if b, err := json.Marshal(res.StructuredContent); err == nil {
+			return string(b), nil
+		}
+	}
+
+	// 回退至 TextContent
 	var resultBuilder strings.Builder
 	for _, content := range res.Content {
 		if textContent, ok := content.(*mcp.TextContent); ok {

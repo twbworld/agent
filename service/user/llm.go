@@ -353,7 +353,6 @@ func (s *llmService) executeSingleTool(ctx context.Context, toolName, arguments 
 		resultStr = string(runes[:maxToolResultLength]) + "\n...(内容过长已截断)"
 	}
 
-	global.Log.Debugf("========= 工具 [%s] 执行结果: %s", toolName, resultStr)
 	return resultStr
 }
 
@@ -490,8 +489,6 @@ func (s *llmService) executeNativeToolCalls(ctx context.Context, toolCalls []ope
 			if len(runes) > maxToolResultLength {
 				resultStr = string(runes[:maxToolResultLength]) + "\n...(内容过长已截断)"
 			}
-
-			global.Log.Debugf("========= MCP 工具 [%s] 原生执行结果: %s", tc.Function.Name, resultStr)
 
 			mu.Lock()
 			toolResults = append(toolResults, common.LLMMessage{

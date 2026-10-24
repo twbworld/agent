@@ -22,7 +22,7 @@ var ignoredHistoryMessages = map[string]struct{}{
 	string(enum.ReplyMsgTransferSuccess):       {},
 	string(enum.ReplyMsgUnsupportedAttachment): {},
 	string(enum.ReplyMsgPromptTooLong):         {},
-	string(enum.ReplyMsgLlmError):              {},
+	string(enum.ReplyMsgLLMError):              {},
 	string(enum.ReplyMsgAiRetrying):            {},
 }
 
@@ -32,23 +32,23 @@ type HistoryService interface {
 	// 它首先尝试从Redis获取历史记录。如果缓存未命中，它将使用分布式锁来防止缓存击穿，
 	// 然后从Chatwoot API回源获取数据，最后将数据存入Redis并返回。
 	// forceFetch: 可选参数，若为 true 则强制跳过缓存直接回源
-	GetOrFetch(ctx context.Context, accountID, conversationID uint, currentMessage string, forceFetch ...bool) ([]common.LlmMessage, error)
+	GetOrFetch(ctx context.Context, accountID, conversationID uint, currentMessage string, forceFetch ...bool) ([]common.LLMMessage, error)
 
 	// Append 将一条或多条消息原子性地追加到指定会话的历史记录中，并刷新其TTL。
-	Append(ctx context.Context, conversationID uint, messages ...common.LlmMessage) error
+	Append(ctx context.Context, conversationID uint, messages ...common.LLMMessage) error
 
 	// Set 直接用给定的历史记录覆盖Redis中的缓存。
-	Set(ctx context.Context, conversationID uint, history []common.LlmMessage) error
+	Set(ctx context.Context, conversationID uint, history []common.LLMMessage) error
 }
 
 type historyService struct{}
 
 // NewHistoryService 创建一个新的 HistoryService 实例
 func NewHistoryService() HistoryService {
-	return &historyService{}
+	return new(historyService)
 }
 
-func (s *historyService) GetOrFetch(ctx context.Context, accountID, conversationID uint, currentMessage string, forceFetch ...bool) ([]common.LlmMessage, error) {
+func (s *historyService) GetOrFetch(ctx context.Context, accountID, conversationID uint, currentMessage string, forceFetch ...bool) ([]common.LLMMessage, error) {
 	// 解析是否强制回源
 	isForce := len(forceFetch) > 0 && forceFetch[0]
 
@@ -80,7 +80,7 @@ func (s *historyService) GetOrFetch(ctx context.Context, accountID, conversation
 
 	// 2. 使用分布式锁防止缓存击穿
 	lockKey := fmt.Sprintf("%s%d", redis.KeyPrefixHistoryLock, conversationID)
-	lockExpiry := time.Duration(global.Config.Redis.HistoryLockExpiry) * time.Second
+	lockExpiry := time.Duration(global.Config().Redis.HistoryLockExpiry) * time.Second
 	agentID, _ := os.Hostname()
 	if agentID == "" {
 		agentID = "unknown-agent"
@@ -102,8 +102,10 @@ func (s *historyService) GetOrFetch(ctx context.Context, accountID, conversation
 			global.Log.Debugf("会话 %d 历史记录Redis缓存未命中，成功获取锁，从Chatwoot API获取", conversationID)
 		}
 		defer func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
 			// 使用后台 context 确保即使原始请求取消，锁释放也能执行
-			if err := global.RedisClient.Del(context.Background(), lockKey).Err(); err != nil {
+			if err := global.RedisClient.Del(bgCtx, lockKey).Err(); err != nil {
 				global.Log.Warnf("释放会话 %d 历史记录锁失败: %v", conversationID, err)
 			}
 		}()
@@ -141,7 +143,7 @@ func (s *historyService) GetOrFetch(ctx context.Context, accountID, conversation
 	return s.fetchAndCache(ctx, accountID, conversationID, currentMessage)
 }
 
-func (s *historyService) Append(ctx context.Context, conversationID uint, messages ...common.LlmMessage) error {
+func (s *historyService) Append(ctx context.Context, conversationID uint, messages ...common.LLMMessage) error {
 	if global.RedisClient == nil {
 		return fmt.Errorf("Redis客户端未初始化")
 	}
@@ -149,7 +151,7 @@ func (s *historyService) Append(ctx context.Context, conversationID uint, messag
 		return nil
 	}
 
-	ttl := utils.GetTTLWithJitter(global.Config.Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(global.Config().Redis.ConversationHistoryTTL)
 	err := global.RedisClient.AppendToConversationHistory(ctx, conversationID, ttl, messages...)
 	if err != nil {
 		global.Log.Errorf("追加消息到会话 %d 历史记录失败: %v", conversationID, err)
@@ -157,11 +159,11 @@ func (s *historyService) Append(ctx context.Context, conversationID uint, messag
 	return err
 }
 
-func (s *historyService) Set(ctx context.Context, conversationID uint, history []common.LlmMessage) error {
+func (s *historyService) Set(ctx context.Context, conversationID uint, history []common.LLMMessage) error {
 	if global.RedisClient == nil {
 		return fmt.Errorf("Redis客户端未初始化")
 	}
-	ttl := utils.GetTTLWithJitter(global.Config.Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(global.Config().Redis.ConversationHistoryTTL)
 	err := global.RedisClient.SetConversationHistory(ctx, conversationID, history, ttl)
 	if err != nil {
 		global.Log.Errorf("设置会话 %d 历史记录失败: %v", conversationID, err)
@@ -170,7 +172,7 @@ func (s *historyService) Set(ctx context.Context, conversationID uint, history [
 }
 
 // fetchAndCache 从Chatwoot获取数据、并存入Redis
-func (s *historyService) fetchAndCache(ctx context.Context, accountID, conversationID uint, currentMessage string) ([]common.LlmMessage, error) {
+func (s *historyService) fetchAndCache(ctx context.Context, accountID, conversationID uint, currentMessage string) ([]common.LLMMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -190,11 +192,11 @@ func (s *historyService) fetchAndCache(ctx context.Context, accountID, conversat
 
 	// 计算历史消息的最大保留时间
 	var historyMaxAgeCutoff int64
-	if global.Config.Ai.HistoryMaxAge > 0 {
-		historyMaxAgeCutoff = time.Now().Unix() - global.Config.Ai.HistoryMaxAge
+	if global.Config().Ai.HistoryMaxAge > 0 {
+		historyMaxAgeCutoff = time.Now().Unix() - global.Config().Ai.HistoryMaxAge
 	}
 
-	formattedHistory := make([]common.LlmMessage, 0, len(chatwootMessages))
+	formattedHistory := make([]common.LLMMessage, 0, len(chatwootMessages))
 	for _, msg := range chatwootMessages {
 		// 过滤掉超过历史最大保留时间的旧消息
 		if historyMaxAgeCutoff > 0 && msg.CreatedAt < historyMaxAgeCutoff {
@@ -235,11 +237,13 @@ func (s *historyService) fetchAndCache(ctx context.Context, accountID, conversat
 			}
 		}
 
-		formattedHistory = append(formattedHistory, common.LlmMessage{Role: role, Content: finalContent})
+		formattedHistory = append(formattedHistory, common.LLMMessage{Role: role, Content: finalContent})
 	}
 
 	// 将格式化后的历史记录存入Redis
-	if err := s.Set(context.Background(), conversationID, formattedHistory); err != nil {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Set(bgCtx, conversationID, formattedHistory); err != nil {
 		// 只记录错误，不阻塞返回
 		global.Log.Errorf("将会话 %d 历史记录存入Redis失败: %v", conversationID, err)
 	}

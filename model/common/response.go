@@ -11,63 +11,58 @@ type Response struct {
 	Code  enum.ResCode `json:"code"`
 	Data  any          `json:"data"`
 	Msg   enum.Msg     `json:"msg"`
-	Token string       `json:"token,omitempty"`
+	Token string       `json:"token,omitzero"`
 }
 
-func result(ctx *gin.Context, code enum.ResCode, msg enum.Msg, data any) {
-	ctx.JSON(http.StatusOK, Response{
-		Code: code,
-		Data: data,
-		Msg:  msg,
-	})
+func (r *Response) WithData[T any](data T) *Response {
+	r.Data = data
+	return r
 }
 
-func resultWs(c chan *Response, code enum.ResCode, msg enum.Msg, data any) {
-	c <- &Response{
-		Code: code,
-		Data: data,
-		Msg:  msg,
-	}
+func (r *Response) WithToken(token string) *Response {
+	r.Token = token
+	return r
 }
 
 // 带data
-func Success(ctx *gin.Context, data any) {
-	result(ctx, enum.SuccessCode, enum.DefaultSuccessMsg, data)
+func Success[T any](ctx *gin.Context, data T) {
+	resp := &Response{Code: enum.SuccessCode, Msg: enum.DefaultSuccessMsg}
+	ctx.JSON(http.StatusOK, resp.WithData(data))
 }
 
-func SuccessWs(c chan *Response, data any) {
-	resultWs(c, enum.SuccessCode, enum.DefaultSuccessMsg, data)
+func SuccessWs[T any](c chan *Response, data T) {
+	resp := &Response{Code: enum.SuccessCode, Msg: enum.DefaultSuccessMsg}
+	c <- resp.WithData(data)
 }
 
 // 带msg,不带data
 func SuccessOk(ctx *gin.Context, message string) {
-	result(ctx, enum.SuccessCode, enum.Msg(message), map[string]any{})
+	resp := &Response{Code: enum.SuccessCode, Msg: enum.Msg(message)}
+	ctx.JSON(http.StatusOK, resp.WithData(map[string]any{}))
 }
 
-func SuccessAuth(ctx *gin.Context, token string, data any) {
-	ctx.JSON(http.StatusOK, Response{
-		Code:  enum.SuccessCode,
-		Data:  data,
-		Msg:   enum.DefaultSuccessMsg,
-		Token: token,
-	})
+func SuccessAuth[T any](ctx *gin.Context, token string, data T) {
+	resp := &Response{Code: enum.SuccessCode, Msg: enum.DefaultSuccessMsg}
+	ctx.JSON(http.StatusOK, resp.WithData(data).WithToken(token))
+}
+
+func SuccessEmpty(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, Response{Code: enum.SuccessCode})
 }
 
 func SuccessAuthWs(c chan *Response, token string) {
-	c <- &Response{
-		Code:  enum.SuccessCode,
-		Data:  make(map[string]any, 0),
-		Msg:   enum.DefaultSuccessMsg,
-		Token: token,
-	}
+	resp := &Response{Code: enum.SuccessCode, Msg: enum.DefaultSuccessMsg}
+	c <- resp.WithData(map[string]any{}).WithToken(token)
 }
 
 func Fail(ctx *gin.Context, message string) {
-	result(ctx, enum.ErrorCode, enum.Msg(message), map[string]any{})
+	resp := &Response{Code: enum.ErrorCode, Msg: enum.Msg(message)}
+	ctx.JSON(http.StatusOK, resp.WithData(map[string]any{}))
 }
 
 func FailWs(c chan *Response, message string) {
-	resultWs(c, enum.ErrorCode, enum.Msg(message), map[string]any{})
+	resp := &Response{Code: enum.ErrorCode, Msg: enum.Msg(message)}
+	c <- resp.WithData(map[string]any{})
 }
 
 func FailNotFound(ctx *gin.Context) {
@@ -77,16 +72,12 @@ func FailNotFound(ctx *gin.Context) {
 	})
 }
 
-// token过期
 func FailAuth(ctx *gin.Context, message string) {
-	ctx.AbortWithStatusJSON(http.StatusOK, Response{
-		Code: enum.AuthErrorCode,
-		Msg:  enum.Msg(message),
-		Data: make(map[string]any, 0),
-	})
+	resp := &Response{Code: enum.AuthErrorCode, Msg: enum.Msg(message)}
+	ctx.AbortWithStatusJSON(http.StatusOK, resp.WithData(map[string]any{}))
 }
 
-// token过期
 func FailAuthWs(c chan *Response, message string) {
-	resultWs(c, enum.AuthErrorCode, enum.Msg(message), map[string]any{})
+	resp := &Response{Code: enum.AuthErrorCode, Msg: enum.Msg(message)}
+	c <- resp.WithData(map[string]any{})
 }

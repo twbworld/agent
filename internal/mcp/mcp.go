@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -31,7 +32,7 @@ type Service interface {
 	// ExecuteTool 解析并执行来自LLM的工具调用请求
 	ExecuteTool(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error)
 	// AddOrUpdateClient 添加或更新一个MCP客户端配置，并执行一次性连接以发现工具
-	AddOrUpdateClient(name string, cfg config.Mcp) error
+	AddOrUpdateClient(ctx context.Context, name string, cfg config.MCP) error
 	// RemoveClient 移除一个MCP客户端
 	RemoveClient(name string) error
 }
@@ -40,7 +41,7 @@ type Service interface {
 type client struct {
 	log         *logrus.Logger
 	clients     map[string]*mcp.Client
-	configs     map[string]config.Mcp
+	configs     map[string]config.MCP
 	tools       map[string]map[string]mcp.Tool // 按客户端和服务名称存储工具，便于快速查找
 	mu          sync.RWMutex
 	appVersion  string
@@ -61,27 +62,36 @@ func (t *transportWithAuth) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // NewClient 创建并初始化一个新的MCP服务客户端
-func NewClient(log *logrus.Logger, mcpConfigs map[string]config.Mcp, appVersion, projectName string) (Service, error) {
+func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP, appVersion, projectName string) (Service, error) {
 	c := &client{
 		log:         log,
 		clients:     make(map[string]*mcp.Client),
-		configs:     make(map[string]config.Mcp),
+		configs:     make(map[string]config.MCP),
 		tools:       make(map[string]map[string]mcp.Tool),
 		appVersion:  appVersion,
 		projectName: projectName,
 	}
 
+	if len(mcpConfigs) == 0 {
+		return c, nil
+	}
+
+	successCount := 0
 	for name, cfg := range mcpConfigs {
-		if err := c.AddOrUpdateClient(name, cfg); err != nil {
-			log.Errorf("初始化MCP客户端 '%s' 失败: %v", name, err)
-			// 即使某个客户端失败，也继续尝试其他客户端
+		if err := c.AddOrUpdateClient(ctx, name, cfg); err != nil {
+			log.Warnf("初始化MCP客户端 '%s' 失败: %v", name, err)
+		} else {
+			successCount++
 		}
+	}
+	if successCount == 0 {
+		return nil, errors.New("所有MCP客户端均初始化失败")
 	}
 
 	return c, nil
 }
 
-func (c *client) AddOrUpdateClient(name string, cfg config.Mcp) error {
+func (c *client) AddOrUpdateClient(ctx context.Context, name string, cfg config.MCP) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -102,24 +112,22 @@ func (c *client) AddOrUpdateClient(name string, cfg config.Mcp) error {
 	}
 
 	// 使用带超时的上下文执行一次性连接
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	connCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	session, err := c.clients[name].Connect(ctx, transport, nil)
+	session, err := c.clients[name].Connect(connCtx, transport, nil)
 	if err != nil {
-		c.log.Errorf("为MCP服务 '%s' 发现工具时连接失败: %v", name, err)
-		delete(c.tools, name) // 确保没有旧的工具信息
-		return nil            // 返回nil以避免阻塞其他客户端的初始化
+		delete(c.tools, name)// 确保没有旧的工具信息
+		return fmt.Errorf("连接失败: %w", err)
 	}
-	defer session.Close() // 操作完成立即关闭会话
+	defer session.Close()
 
-	// 发现并缓存工具
 	loadedTools := make(map[string]mcp.Tool)
-	for tool, err := range session.Tools(ctx, nil) {
+	//发现并缓存tool; 除了Tool, 还有resource和prompt,三大顶层数据
+	for tool, err := range session.Tools(connCtx, nil) {
 		if err != nil {
-			c.log.Errorf("从MCP服务 '%s' 获取工具列表时出错: %v", name, err)
 			delete(c.tools, name)
-			return nil // 返回nil
+			return fmt.Errorf("获取工具列表出错: %w", err)
 		}
 		loadedTools[tool.Name] = *tool
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
@@ -23,15 +24,19 @@ import (
 
 // KeywordReloader 作为总同步/审计任务，从 Chatwoot 拉取全量数据，
 // 并与上次同步时间对比，找出增量数据进行处理，同时清理已不存在的旧数据。
-func (m *Manager) KeywordReloader() error {
-	ctx := context.Background()
+func (m *Manager) KeywordReloader(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	agentID, _ := os.Hostname()
 	if agentID == "" {
 		agentID = "unknown_agent"
 	}
 
 	// --- 获取分布式锁 ---
-	locked, err := dao.App.KeywordsDb.AcquireSyncLock(ctx, agentID)
+	lockExpiry := time.Duration(global.Config().Redis.LockExpiry) * time.Second
+	locked, err := dao.App.KeywordsDB.AcquireSyncLock(ctx, agentID, lockExpiry)
 	if err != nil {
 		return fmt.Errorf("检查同步锁失败: %w", err)
 	}
@@ -43,7 +48,7 @@ func (m *Manager) KeywordReloader() error {
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if releaseErr := dao.App.KeywordsDb.ReleaseSyncLock(releaseCtx, agentID); releaseErr != nil {
+		if releaseErr := dao.App.KeywordsDB.ReleaseSyncLock(releaseCtx, agentID); releaseErr != nil {
 			global.Log.Errorf("释放Redis同步锁失败: %v", releaseErr)
 		}
 	}()
@@ -64,7 +69,7 @@ func (m *Manager) KeywordReloader() error {
 	}
 
 	// 增加“自冷却”机制，避免短时间内重复执行
-	minSyncInterval := time.Duration(global.Config.Ai.KeywordSyncInterval) * time.Second
+	minSyncInterval := time.Duration(global.Config().Ai.KeywordSyncInterval) * time.Second
 	if !lastSyncTime.IsZero() && time.Since(lastSyncTime) < minSyncInterval {
 		global.Log.Infof("距离上次成功同步不足 %v，跳过本次任务", minSyncInterval)
 		return nil
@@ -90,20 +95,15 @@ func (m *Manager) KeywordReloader() error {
 			newLatestSyncTime = updatedAt
 		}
 
-		qType, qText := m.parseShortCode(resp.ShortCode)
-
-		if qType == enum.KeywordTypeSemantic || qType == enum.KeywordTypeHybrid {
+		isSemantic, exactRule := m.classifyResponse(resp)
+		if isSemantic {
 			allSemanticIDs = append(allSemanticIDs, fmt.Sprintf("%s%d", dao.CannedResponseVectorIDPrefix, resp.Id))
 			if updatedAt.After(lastSyncTime) {
 				responsesToProcess = append(responsesToProcess, resp)
 			}
 		}
-		if qType == enum.KeywordTypeExact || qType == enum.KeywordTypeHybrid {
-			if qText != "" {
-				rule := resp
-				rule.ShortCode = strings.ToLower(qText)
-				exactMatchRules = append(exactMatchRules, rule)
-			}
+		if exactRule != nil {
+			exactMatchRules = append(exactMatchRules, *exactRule)
 		}
 	}
 
@@ -126,7 +126,7 @@ func (m *Manager) KeywordReloader() error {
 	})
 	wg.Go(func() error {
 		// 清理向量数据库中已失效的条目
-		return m.pruneVectorDb(ctx, allSemanticIDs)
+		return m.pruneVectorDB(ctx, allSemanticIDs)
 	})
 	if err := wg.Wait(); err != nil {
 		syncErr = err
@@ -155,17 +155,12 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 
 	var semanticRules, exactMatchRules []chatwoot.CannedResponse
 	for _, resp := range responses {
-		qType, qText := m.parseShortCode(resp.ShortCode)
-		if qText == "" {
-			continue
-		}
-		if qType == enum.KeywordTypeSemantic || qType == enum.KeywordTypeHybrid {
+		isSemantic, exactRule := m.classifyResponse(resp)
+		if isSemantic {
 			semanticRules = append(semanticRules, resp)
 		}
-		if qType == enum.KeywordTypeExact || qType == enum.KeywordTypeHybrid {
-			rule := resp
-			rule.ShortCode = strings.ToLower(qText)
-			exactMatchRules = append(exactMatchRules, rule)
+		if exactRule != nil {
+			exactMatchRules = append(exactMatchRules, *exactRule)
 		}
 	}
 
@@ -182,7 +177,7 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 	// 并发更新向量数据库
 	if len(documentsForVectorDB) > 0 {
 		wg.Go(func() error {
-			if _, err := dao.App.VectorDb.BatchUpsert(ctx, documentsForVectorDB); err != nil {
+			if _, err := dao.App.VectorDB.BatchUpsert(ctx, documentsForVectorDB); err != nil {
 				return fmt.Errorf("精准更新向量数据库失败: %w", err)
 			}
 			global.Log.Debugf("成功精准更新 %d 条规则到向量数据库", len(documentsForVectorDB))
@@ -194,7 +189,7 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 		wg.Go(func() error {
 			// 在实时更新场景下，直接HSet即可，无需先删除。
 			if global.RedisClient != nil {
-				if _, err := dao.App.KeywordsDb.SaveKeywordsToRedis(ctx, exactMatchRules); err != nil {
+				if _, err := dao.App.KeywordsDB.SaveKeywordsToRedis(ctx, exactMatchRules); err != nil {
 					return fmt.Errorf("精准更新精确匹配规则到Redis失败: %w", err)
 				}
 			}
@@ -209,7 +204,7 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 
 // generateVectorDocs 为语义规则生成向量文档。
 func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.CannedResponse) ([]vector.Document, error) {
-	if global.LlmService == nil || global.EmbeddingService == nil {
+	if global.LLMService == nil || global.EmbeddingService == nil {
 		return nil, errors.New("LLM或Embedding服务未初始化")
 	}
 
@@ -230,13 +225,13 @@ func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.Canne
 				return nil
 			}
 
-			respMsg, err := global.LlmService.Chat(ctx, &llm.ChatRequest{
+			respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
 				Size:         enum.ModelSmall,
 				SystemPrompt: enum.SystemPromptGenQuestionFromKeyword,
-				Messages: []common.LlmMessage{
+				Messages: []common.LLMMessage{
 					{Role: openai.ChatMessageRoleUser, Content: seedQuestion},
 				},
-				Temperature:     new(global.Config.Ai.TriageTemperature),
+				Temperature:     new(global.Config().Ai.TriageTemperature),
 				DisableThinking: true,
 			})
 			if err != nil {
@@ -267,7 +262,7 @@ func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.Canne
 		questionsToEmbed[i] = job.standardQuestion
 	}
 
-	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config.LlmEmbedding.BatchTimeout)*time.Second)
+	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config().LLMEmbedding.BatchTimeout)*time.Second)
 	defer cancel()
 	embeddings, err := global.EmbeddingService.CreateEmbeddings(embedCtx, questionsToEmbed)
 	if err != nil {
@@ -307,7 +302,7 @@ func (m *Manager) syncExactMatchCache(ctx context.Context, exactMatchRules []cha
 		}
 		// b. 写入新数据
 		if len(exactMatchRules) > 0 {
-			if _, err := dao.App.KeywordsDb.SaveKeywordsToRedis(ctx, exactMatchRules); err != nil {
+			if _, err := dao.App.KeywordsDB.SaveKeywordsToRedis(ctx, exactMatchRules); err != nil {
 				return fmt.Errorf("重建Redis缓存时写入新数据失败: %w", err)
 			}
 		}
@@ -322,17 +317,17 @@ func (m *Manager) syncExactMatchCache(ctx context.Context, exactMatchRules []cha
 	return nil
 }
 
-// pruneVectorDb 清理向量数据库中不再存在的条目。
-func (m *Manager) pruneVectorDb(ctx context.Context, activeIDs []string) error {
-	if global.VectorDb == nil {
+// pruneVectorDB 清理向量数据库中不再存在的条目。
+func (m *Manager) pruneVectorDB(ctx context.Context, activeIDs []string) error {
+	if global.VectorDB == nil {
 		return nil // 如果没有向量数据库，则静默忽略
 	}
-	prunedCount, err := dao.App.VectorDb.PruneStale(ctx, activeIDs)
+	prunedCount, err := dao.App.VectorDB.PruneStale(ctx, activeIDs)
 	if err != nil {
 		global.Log.Warnf("清理向量数据库中过期条目失败: %v", err)
 	}
 	if prunedCount > 0 {
-		global.Log.Printf("成功从向量数据库中清理 %d 条过期条目", prunedCount)
+		global.Log.Infof("成功从向量数据库中清理 %d 条过期条目", prunedCount)
 	}
 	return nil
 }
@@ -348,8 +343,8 @@ func (m *Manager) updateInMemoryMap(responses []chatwoot.CannedResponse) {
 
 // parseShortCode 是一个统一的 short_code 解析辅助函数
 func (m *Manager) parseShortCode(shortCode string) (qType enum.KeywordType, qText string) {
-	hybridPrefix := global.Config.Ai.HybridPrefix
-	semanticPrefix := global.Config.Ai.SemanticPrefix
+	hybridPrefix := global.Config().Ai.HybridPrefix
+	semanticPrefix := global.Config().Ai.SemanticPrefix
 
 	if hybridPrefix != "" && strings.HasPrefix(shortCode, hybridPrefix) {
 		return enum.KeywordTypeHybrid, strings.TrimPrefix(shortCode, hybridPrefix)
@@ -361,11 +356,9 @@ func (m *Manager) parseShortCode(shortCode string) (qType enum.KeywordType, qTex
 }
 
 // LoadKeywords 从Redis加载关键词到内存，并处理分布式锁
-func (m *Manager) LoadKeywords() error {
-	ctx := context.Background()
-
+func (m *Manager) LoadKeywords(ctx context.Context) error {
 	// 1. 尝试从Redis加载数据
-	responses, err := dao.App.KeywordsDb.LoadAllKeywordsFromRedis(ctx)
+	responses, err := dao.App.KeywordsDB.LoadAllKeywordsFromRedis(ctx)
 	if err == nil && len(responses) > 0 {
 		// 缓存命中，直接加载到内存
 		m.updateInMemoryMap(responses)
@@ -380,7 +373,7 @@ func (m *Manager) LoadKeywords() error {
 
 	// 2. 缓存未命中或加载失败，执行一次同步
 	// KeywordReloader内部会处理分布式锁
-	if err := m.KeywordReloader(); err != nil {
+	if err := m.KeywordReloader(ctx); err != nil {
 		return fmt.Errorf("启动时同步关键词失败: %w", err)
 	}
 
@@ -396,4 +389,28 @@ func (m *Manager) LoadKeywords() error {
 	}
 
 	return nil
+}
+
+// classifyResponse 解析单条预设回复，校验短码长度与格式，并分类为语义规则与精确匹配规则
+func (m *Manager) classifyResponse(resp chatwoot.CannedResponse) (isSemantic bool, exactRule *chatwoot.CannedResponse) {
+	qType, qText := m.parseShortCode(resp.ShortCode)
+	if qText == "" {
+		return false, nil
+	}
+
+	if qType == enum.KeywordTypeSemantic || qType == enum.KeywordTypeHybrid {
+		isSemantic = true
+	}
+
+	if qType == enum.KeywordTypeExact || qType == enum.KeywordTypeHybrid {
+		rule := resp
+		rule.ShortCode = strings.ToLower(qText)
+		if utf8.RuneCountInString(rule.ShortCode) > int(global.Config().Ai.MaxShortCodeLength) {
+			global.Log.Warnf("short_code 超出长度限制，已跳过: %s", rule.ShortCode)
+		} else {
+			exactRule = &rule
+		}
+	}
+
+	return isSemantic, exactRule
 }

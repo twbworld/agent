@@ -6,30 +6,12 @@ import (
 	"github.com/amikos-tech/chroma-go/pkg/embeddings"
 )
 
-// Document 是一个通用的向量文档结构体，用于在应用内部传递数据
-type Document struct {
-	ID        string
-	Metadata  map[string]any
-	Embedding []float32
-}
-
-// Service 定义了向量数据库服务的接口，封装了底层客户端
-type Service interface {
-	Heartbeat(ctx context.Context) error
-	Close() error
-	GetOrCreateCollection(ctx context.Context, name string) (chroma.Collection, error)
-	// 批量插入或更新文档到指定的集合中
-	Upsert(ctx context.Context, collectionName string, documents []Document) error
-	// 根据ID批量删除文档
-	DeleteByIDs(ctx context.Context, collectionName string, ids []string) (int, error)
-}
-
-type client struct {
+type chromaClient struct {
 	client chroma.Client
 }
 
 // NewClient 创建一个新的ChromaDB v2客户端实例
-func NewClient(baseURL, authToken string) (Service, error) {
+func NewChromaClient(baseURL, authToken string) (Service, error) {
 	clientOptions := []chroma.ClientOption{
 		chroma.WithBaseURL(baseURL),
 	}
@@ -45,16 +27,16 @@ func NewClient(baseURL, authToken string) (Service, error) {
 		return nil, err
 	}
 
-	return &client{
+	return &chromaClient{
 		client: cli,
 	}, nil
 }
 
-func (c *client) Heartbeat(ctx context.Context) error {
+func (c *chromaClient) Heartbeat(ctx context.Context) error {
 	return c.client.Heartbeat(ctx)
 }
 
-func (c *client) Close() error {
+func (c *chromaClient) Close() error {
 	return c.client.Close()
 }
 
@@ -84,16 +66,16 @@ func (f *NoOpEmbeddingFunction) SupportedSpaces() []embeddings.DistanceMetric {
 	return []embeddings.DistanceMetric{embeddings.L2}
 }
 
-func (c *client) GetOrCreateCollection(ctx context.Context, name string) (chroma.Collection, error) {
+func (c *chromaClient) GetOrCreateCollection(ctx context.Context, name string) (chroma.Collection, error) {
 	// 使用自定义的 NoOpEmbeddingFunction 来覆盖默认的嵌入函数，防止在静态编译环境下因加载 onnxruntime 而导致 cgo 相关的 SIGSEGV 错误。
-	col, err := c.client.GetOrCreateCollection(ctx, name, chroma.WithEmbeddingFunctionCreate(&NoOpEmbeddingFunction{}))
+	col, err := c.client.GetOrCreateCollection(ctx, name, chroma.WithEmbeddingFunctionCreate(new(NoOpEmbeddingFunction)))
 	if err != nil {
 		return nil, err
 	}
 	return col, nil
 }
 
-func (c *client) Upsert(ctx context.Context, collectionName string, documents []Document) error {
+func (c *chromaClient) Upsert(ctx context.Context, collectionName string, documents []Document) error {
 	if len(documents) == 0 {
 		return nil
 	}
@@ -122,7 +104,7 @@ func (c *client) Upsert(ctx context.Context, collectionName string, documents []
 	)
 }
 
-func (c *client) DeleteByIDs(ctx context.Context, collectionName string, ids []string) (int, error) {
+func (c *chromaClient) DeleteByIDs(ctx context.Context, collectionName string, ids []string) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}

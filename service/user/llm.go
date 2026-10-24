@@ -1,6 +1,7 @@
 package user
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -22,16 +23,20 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-type LlmService interface {
-	Triage(ctx context.Context, content string, history []common.LlmMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
+type LLMService interface {
+	Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
 	// RunReActLoop 控制着LLM进行"思考-调用-观察"的多轮循环，并处理最终响应
-	RunReActLoop(ctx context.Context, param *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LlmMessage, sender common.Sender) (*common.LlmComplexResponse, []common.LlmMessage, error)
+	RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LLMMessage, sender common.Sender) (*common.LLMComplexResponse, []common.LLMMessage, error)
 }
 
-type llmService struct{}
+type llmService struct {
+	localTools []openai.Tool
+}
 
-func NewLlmService() LlmService {
-	return &llmService{}
+func NewLLMService() LLMService {
+	return &llmService{
+		localTools: getToolDefinitions(),
+	}
 }
 
 // 清洗并降级容错提取 JSON 的公共方法
@@ -49,8 +54,8 @@ func (s *llmService) cleanJSON(raw string) string {
 	return raw
 }
 
-func (s *llmService) Triage(ctx context.Context, content string, history []common.LlmMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
-	if global.LlmService == nil {
+func (s *llmService) Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
+	if global.LLMService == nil {
 		return nil, fmt.Errorf("LLM客户端未初始化")
 	}
 
@@ -120,24 +125,24 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 			},
 		},
 		"required":             []string{"intent", "emotion", "urgency", "answer_id"},
-		"additionalProperties": false,
+		"additionalProperties": false, //是否约束参数下的字段,避免幻觉参数
 	}
 
 	// 调用小模型,使用结构化输出
-	messages := make([]common.LlmMessage, len(history), len(history)+1)
+	messages := make([]common.LLMMessage, len(history), len(history)+1)
 	copy(messages, history)
-	messages = append(messages, common.LlmMessage{
+	messages = append(messages, common.LLMMessage{
 		Role:    openai.ChatMessageRoleUser,
 		Content: finalContent.String(),
 	})
-	respMsg, err := global.LlmService.Chat(ctx, &llm.ChatRequest{
+	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
 		Size:            enum.ModelSmall,
 		SystemPrompt:    enum.SystemPromptTriage,
 		Messages:        messages,
 		SchemaName:      enum.SchemaNameTriage,
 		Schema:          triageSchema,
 		Strict:          true,
-		Temperature:     new(global.Config.Ai.TriageTemperature),
+		Temperature:     new(global.Config().Ai.TriageTemperature),
 		DisableThinking: true,
 	})
 	if err != nil {
@@ -222,183 +227,234 @@ type mappedTool struct {
 	Def        mcp.Tool
 }
 
-func (s *llmService) RunReActLoop(ctx context.Context, param *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LlmMessage, sender common.Sender) (*common.LlmComplexResponse, []common.LlmMessage, error) {
-	if global.LlmService == nil {
-		return nil, nil, fmt.Errorf("LLM客户端未初始化")
-	}
-
-	systemPrompt := enum.SystemPromptAgent
-
-	var tools []openai.Tool
-	toolsMap := make(map[string]mappedTool)
-
-	if global.McpService != nil {
-		toolMapByClient := global.McpService.GetAvailableToolsWithClient()
-
-		// 提取 Key 并排序，保证顺序绝对一致，最大化命中 KV Cache
-		clientNames := make([]string, 0, len(toolMapByClient))
-		for cName := range toolMapByClient {
-			clientNames = append(clientNames, cName)
-		}
-		sort.Strings(clientNames)
-
-		for _, clientName := range clientNames {
-			clientTools := toolMapByClient[clientName]
-			// 对客户端内的工具名也进行排序
-			sort.Slice(clientTools, func(i, j int) bool {
-				return clientTools[i].Name < clientTools[j].Name
-			})
-
-			for _, tool := range clientTools {
-				safeName := fmt.Sprintf("%s_%s", clientName, tool.Name)
-				toolsMap[safeName] = mappedTool{ClientName: clientName, ToolName: tool.Name, Def: tool}
-
-				var schema any = tool.InputSchema
-				if schema == nil {
-					schema = map[string]any{"type": "object", "properties": map[string]any{}}
-				}
-
-				tools = append(tools, openai.Tool{
-					Type: openai.ToolTypeFunction, //这不能使用ToolTypeMCP
-					Function: &openai.FunctionDefinition{
-						Name:        safeName,
-						Description: tool.Description,
-						Parameters:  schema,
-					},
-				})
-			}
-		}
-	}
-
-	// 注入虚拟工具
-	tools = append(tools, openai.Tool{
-		Type: openai.ToolTypeFunction,
-		Function: &openai.FunctionDefinition{
-			Name:        string(enum.ToolTransferToHuman),
-			Description: "当无法处理、用户要求、情绪激动或涉及高风险业务时，调用此工具转接人工客服。",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"reason": map[string]any{
-						"type": "string",
-						"enum": []string{
-							string(enum.TransferToHuman1),
-							string(enum.TransferToHuman4),
-							string(enum.TransferToHuman5),
-							string(enum.TransferToHuman6),
-						},
-						"description": "转接人工的具体原因",
-					},
-				},
-				"required":             []string{"reason"},
-				"additionalProperties": false, // 严格约束
-			},
-		},
-	})
-
-	// 优化点 2: 严格遵循静态 -> 动态的最佳排列次序: Context -> Docs -> Time -> Question
-	var finalContent strings.Builder
+// buildAgentUserPrompt 按照 Context -> Docs -> Time -> Question 的确定性顺序组装用户提示词，最大化 KV Cache 命中率
+func (s *llmService) buildAgentUserPrompt(content string, referenceDocs []dao.SearchResult, sender common.Sender) string {
+	var sb strings.Builder
 	contextPrompt, err := s.buildContextPrompt(sender)
 	if err != nil {
 		global.Log.Warnf("[RunReActLoop] 构建上下文提示词失败: %v", err)
 	} else if contextPrompt != "" {
-		finalContent.WriteString("--- 上下文信息 ---\n")
-		finalContent.WriteString(contextPrompt)
-		finalContent.WriteString("\n")
+		sb.WriteString("--- 上下文信息 ---\n")
+		sb.WriteString(contextPrompt)
+		sb.WriteString("\n")
 	}
 
 	if len(referenceDocs) > 0 {
-		finalContent.WriteString("--- 参考资料 ---\n")
+		sb.WriteString("--- 参考资料 ---\n")
 		for _, doc := range referenceDocs {
-			if doc.Question == "" {
-				doc.Question = "相关信息"
-			}
-			fmt.Fprintf(&finalContent, "[问题]: %s\n[回答]: %s\n---\n", doc.Question, doc.Answer)
+			question := cmp.Or(doc.Question, "相关信息")
+			fmt.Fprintf(&sb, "[问题]: %s\n[回答]: %s\n---\n", question, doc.Answer)
 		}
 	}
 
-	finalContent.WriteString("--- 当前系统时间 ---\n")
-	finalContent.WriteString(time.Now().Format("2006-01-02 15:04:05"))
-	finalContent.WriteString("\n\n--- 用户最新问题 ---\n")
-	finalContent.WriteString(param.Content)
+	sb.WriteString("--- 当前系统时间 ---\n")
+	sb.WriteString(time.Now().Format("2006-01-02 15:04:05"))
+	sb.WriteString("\n\n--- 用户最新问题 ---\n")
+	sb.WriteString(content)
 
-	global.Log.Debugln("LLM系统提示词==========", systemPrompt)
+	return sb.String()
+}
+
+// buildMCPTools 获取并装配 MCP 工具定义为 OpenAI Tool 格式，按字母排序以最大化 KV Cache 命中率
+func (s *llmService) buildMCPTools() ([]openai.Tool, map[string]mappedTool) {
+	if global.MCPService == nil {
+		return nil, nil
+	}
+
+	toolMapByClient := global.MCPService.GetAvailableToolsWithClient()
+
+	// 提取 Key 并排序，保证顺序绝对一致，最大化命中 KV Cache
+	clientNames := make([]string, 0, len(toolMapByClient))
+	for cName := range toolMapByClient {
+		clientNames = append(clientNames, cName)
+	}
+	sort.Strings(clientNames)
+
+	mcpToolsMap := make(map[string]mappedTool)
+	var tools []openai.Tool
+
+	for _, clientName := range clientNames {
+		clientTools := toolMapByClient[clientName]
+		// 对客户端内的工具名也进行排序
+		sort.Slice(clientTools, func(i, j int) bool {
+			return clientTools[i].Name < clientTools[j].Name
+		})
+
+		for _, tool := range clientTools {
+			safeName := fmt.Sprintf("%s_%s", clientName, tool.Name)
+			mcpToolsMap[safeName] = mappedTool{ClientName: clientName, ToolName: tool.Name, Def: tool}
+
+			var schema map[string]any
+			if tool.InputSchema == nil {
+				schema = map[string]any{"type": "object", "properties": map[string]any{}}
+			} else {
+				// 序列化后反序列化，确保类型为 map[string]any，便于注入属性
+				b, _ := json.Marshal(tool.InputSchema)
+				_ = json.Unmarshal(b, &schema)
+			}
+
+			if schema != nil {
+				schema["additionalProperties"] = false
+
+				// OpenAI 的 Strict 模式要求 properties 中的所有字段必须都在 required 内
+				if props, ok := schema["properties"].(map[string]any); ok && len(props) > 0 {
+					var required []string
+					for k := range props {
+						required = append(required, k)
+					}
+					schema["required"] = required
+				}
+			}
+
+			tools = append(tools, openai.Tool{
+				Type: openai.ToolTypeFunction,
+				Function: &openai.FunctionDefinition{
+					Name:        safeName,
+					Description: tool.Description,
+					Strict:      true,
+					Parameters:  schema,
+				},
+			})
+		}
+	}
+	return tools, mcpToolsMap
+}
+
+// executeSingleTool 执行单个工具调用（含参数安全注入、MCP 调用、数据归属校验及长度截断）
+func (s *llmService) executeSingleTool(ctx context.Context, toolName, arguments string, mcpToolsMap map[string]mappedTool, sender common.Sender) string {
+	var resultStr string
+	if meta, ok := mcpToolsMap[toolName]; ok {
+		safeArgs, shouldExecute, rejectReason := s.ensureSafeArguments(arguments, meta.Def, sender)
+		if !shouldExecute {
+			resultStr = rejectReason
+		} else {
+			rawResult, mcpErr := global.MCPService.ExecuteTool(ctx, meta.ClientName, meta.ToolName, safeArgs)
+			if mcpErr != nil {
+				resultStr = fmt.Errorf("[%s]%w", toolName, mcpErr).Error()
+			} else if !s.verifyToolResultOwnership(rawResult, sender) {
+				currentUserID := ""
+				if sender.Identifier != nil {
+					currentUserID = *sender.Identifier
+				}
+				resultStr = fmt.Sprintf("安全拦截: 拒绝访问。数据归属与当前用户(%s)不一致。", currentUserID)
+			} else {
+				resultStr = rawResult
+			}
+		}
+	} else if res, err := executeTool(ctx, toolName, arguments); err == nil {
+		resultStr = res
+	} else {
+		resultStr = fmt.Sprintf("[%s]执行失败: %v", toolName, err)
+	}
+
+	const maxToolResultLength = 4096
+	runes := []rune(resultStr)
+	if len(runes) > maxToolResultLength {
+		resultStr = string(runes[:maxToolResultLength]) + "\n...(内容过长已截断)"
+	}
+
+	global.Log.Debugf("========= 工具 [%s] 执行结果: %s", toolName, resultStr)
+	return resultStr
+}
+
+func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LLMMessage, sender common.Sender) (*common.LLMComplexResponse, []common.LLMMessage, error) {
+	if global.LLMService == nil {
+		return nil, nil, fmt.Errorf("LLM客户端未初始化")
+	}
+
+	if req != nil && req.Conversation.ID != 0 {
+		ctx = WithConversationID(ctx, req.Conversation.ID)
+	}
+
+	systemPrompt := enum.SystemPromptAgent
+
+	// 装配 MCP 工具与本地内置工具
+	mcpTools, mcpToolsMap := s.buildMCPTools()
+	tools := make([]openai.Tool, 0, len(mcpTools)+len(s.localTools))
+	tools = append(tools, mcpTools...)
+	tools = append(tools, s.localTools...)
+
+	userPrompt := s.buildAgentUserPrompt(req.Content, referenceDocs, sender)
+
+	global.Log.Debugln("LLM系统提示词==========", userPrompt)
 
 	// 能够确保后续工具调用的 N 个回合之间始终保持绝对连贯且越来越长的 KV 前缀，实现 100% 缓存命中。
-	// 根据实际轮数精准预分配容量，杜绝 ReAct 过程中的底层数组扩容
-	// 容量 = 历史消息数 + 1条当前User问题 + 每轮至多产生2条消息(Assistant + Tool)
-	currentHistory := make([]common.LlmMessage, len(history), len(history)+1+int(global.Config.Ai.MaxReActRounds)*2)
+	currentHistory := make([]common.LLMMessage, len(history), len(history)+1+int(global.Config().Ai.MaxReActRounds)*2)
 	copy(currentHistory, history)
-	currentHistory = append(currentHistory, common.LlmMessage{
+	currentHistory = append(currentHistory, common.LLMMessage{
 		Role:    openai.ChatMessageRoleUser,
-		Content: finalContent.String(),
+		Content: userPrompt,
 	})
 
-	var intermediateMsgs []common.LlmMessage
-
-	// 开启标准的 ReAct 循环（设5轮兜底死循环跳出）
-	for i := range global.Config.Ai.MaxReActRounds {
-		global.Log.Debugf("开始第 %d 轮 ReAct 循环...", i+1)
-
-		respMsg, err := global.LlmService.Chat(ctx, &llm.ChatRequest{
-			Size:         enum.ModelLarge,
-			SystemPrompt: systemPrompt,
-			Messages:     currentHistory,
-			Tools:        tools,
-			Temperature:  new(global.Config.Ai.AgentTemperature),
-		})
-		if err != nil {
-			return nil, intermediateMsgs, fmt.Errorf("调用LLM失败: %w", err)
-		}
-
-		//LLM指示 转人工
-		for _, tc := range respMsg.ToolCalls {
-			if tc.Function.Name == string(enum.ToolTransferToHuman) {
-				global.Log.Debugf("[ReAct] LLM主动调用了转人工工具: %s", tc.Function.Arguments)
-
-				var args struct {
-					Reason string `json:"reason"`
-				}
-				reasonEnum := enum.TransferToHuman5
-				if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err == nil && args.Reason != "" {
-					reasonEnum = enum.TransferToHuman(args.Reason)
-				}
-
-				return &common.LlmComplexResponse{
-					TransferToHuman: true,
-					TransferReason:  reasonEnum,
-				}, intermediateMsgs, nil
-			}
-		}
-
-		if len(respMsg.ToolCalls) == 0 {
-			return &common.LlmComplexResponse{
-				TransferToHuman: false,
-				Reply:           respMsg.Content,
-			}, intermediateMsgs, nil
-		}
-
-		assistantMsg := common.LlmMessage{
-			Role:      openai.ChatMessageRoleAssistant,
-			Content:   respMsg.Content,
-			ToolCalls: respMsg.ToolCalls,
-		}
-		intermediateMsgs = append(intermediateMsgs, assistantMsg)
-		currentHistory = append(currentHistory, assistantMsg)
-
-		//LLM指示调用MCP工具
-		toolResults := s.executeNativeToolCalls(ctx, respMsg.ToolCalls, sender, toolsMap)
-		intermediateMsgs = append(intermediateMsgs, toolResults...)
-		currentHistory = append(currentHistory, toolResults...)
+	chatReq := &llm.ChatRequest{
+		Size:         enum.ModelLarge,
+		SystemPrompt: systemPrompt,
+		Messages:     currentHistory,
+		Tools:        tools,
+		Temperature:  new(global.Config().Ai.AgentTemperature),
+		MaxRounds:    int(global.Config().Ai.MaxReActRounds),
 	}
 
-	global.Log.Warnf("会话 %d 超出了 ReAct 循环最大次数，强制兜底转人工。", param.Conversation.ID)
-	return &common.LlmComplexResponse{TransferToHuman: true}, intermediateMsgs, nil
+	var isTransfer bool
+	var transferReason enum.TransferToHuman
+	originalLen := len(currentHistory)
+
+	// 核心修改：利用底层的 ChatAuto 处理自动化 ReAct
+	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq, func(tCtx context.Context, toolName, arguments string) (string, error) {
+		// 拦截转人工操作，发送终止循环指令
+		if toolName == string(enum.ToolTransferToHuman) {
+			isTransfer = true
+			var args common.ToolArgsTransfer
+			transferReason = enum.TransferToHuman5
+			if e := json.Unmarshal([]byte(arguments), &args); e == nil && args.Reason != "" {
+				transferReason = enum.TransferToHuman(args.Reason)
+			}
+			global.Log.Debugf("[ReAct] LLM主动调用了转人工工具: %s", arguments)
+			return "", llm.ErrStopAuto
+		}
+
+		return s.executeSingleTool(tCtx, toolName, arguments, mcpToolsMap, sender), nil
+	})
+
+	// 抽离中间思考记录
+	var intermediateMsgs []common.LLMMessage
+	if len(finalMsgs) > originalLen {
+		intermediateMsgs = finalMsgs[originalLen:]
+	}
+
+	// 处理兜底强制退出
+	if errors.Is(err, llm.ErrMaxRoundsExceeded) {
+		global.Log.Warnf("会话 %d 超出了 ReAct 循环最大次数，强制兜底转人工。", req.Conversation.ID)
+		return &common.LLMComplexResponse{TransferToHuman: true}, intermediateMsgs, nil
+	} else if err != nil {
+		return nil, intermediateMsgs, fmt.Errorf("调用LLM失败: %w", err)
+	}
+
+	if isTransfer {
+		return &common.LLMComplexResponse{
+			TransferToHuman: true,
+			TransferReason:  transferReason,
+		}, intermediateMsgs, nil
+	}
+
+	// 提取最终回复 (如果循环未超限且没有主动转人工)
+	var finalReply string
+	if len(finalMsgs) > 0 {
+		lastMsg := finalMsgs[len(finalMsgs)-1]
+		if lastMsg.Role == openai.ChatMessageRoleAssistant && len(lastMsg.ToolCalls) == 0 {
+			finalReply = lastMsg.Content
+		}
+	}
+
+	return &common.LLMComplexResponse{
+		TransferToHuman: false,
+		Reply:           finalReply,
+	}, intermediateMsgs, nil
 }
 
 // executeNativeToolCalls 原生函数调用的执行与拦截封装
-func (s *llmService) executeNativeToolCalls(ctx context.Context, toolCalls []openai.ToolCall, sender common.Sender, toolsMap map[string]mappedTool) []common.LlmMessage {
-	var toolResults []common.LlmMessage
+func (s *llmService) executeNativeToolCalls(ctx context.Context, toolCalls []openai.ToolCall, sender common.Sender, toolsMap map[string]mappedTool) []common.LLMMessage {
+	var toolResults []common.LLMMessage
 	var mu sync.Mutex
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(5)
@@ -411,7 +467,7 @@ func (s *llmService) executeNativeToolCalls(ctx context.Context, toolCalls []ope
 				if !shouldExecute {
 					resultStr = rejectReason
 				} else {
-					rawResult, err := global.McpService.ExecuteTool(gCtx, meta.ClientName, meta.ToolName, safeArgs)
+					rawResult, err := global.MCPService.ExecuteTool(gCtx, meta.ClientName, meta.ToolName, safeArgs)
 					if err != nil {
 						resultStr = fmt.Errorf("[%s]%w", tc.Function.Name, err).Error()
 					} else if !s.verifyToolResultOwnership(rawResult, sender) {
@@ -438,7 +494,7 @@ func (s *llmService) executeNativeToolCalls(ctx context.Context, toolCalls []ope
 			global.Log.Debugf("========= MCP 工具 [%s] 原生执行结果: %s", tc.Function.Name, resultStr)
 
 			mu.Lock()
-			toolResults = append(toolResults, common.LlmMessage{
+			toolResults = append(toolResults, common.LLMMessage{
 				Role:       openai.ChatMessageRoleTool,
 				Content:    resultStr,
 				ToolCallID: tc.ID,
@@ -472,7 +528,7 @@ func (s *llmService) ensureSafeArguments(args string, toolDef mcp.Tool, sender c
 		return jsontext.Value(args), true, ""
 	}
 
-	if _, hasUser := props[admin.McpArgUserId]; hasUser {
+	if _, hasUser := props[admin.MCPArgUserId]; hasUser {
 		var safeUserID string
 		if sender.Identifier != nil {
 			safeUserID = *sender.Identifier
@@ -483,7 +539,7 @@ func (s *llmService) ensureSafeArguments(args string, toolDef mcp.Tool, sender c
 			return nil, false, "执行失败: 当前用户未登录(无身份标识)，无法执行涉及用户数据的操作。"
 		}
 
-		argMap[admin.McpArgUserId] = safeUserID
+		argMap[admin.MCPArgUserId] = safeUserID
 		if newArgs, err := json.Marshal(argMap); err == nil {
 			return newArgs, true, ""
 		}
@@ -503,7 +559,7 @@ func (s *llmService) verifyToolResultOwnership(rawResult string, sender common.S
 
 	// 提取数据中的用户ID
 	var dataUserID string
-	if v, ok := resultData[admin.McpArgUserId]; ok {
+	if v, ok := resultData[admin.MCPArgUserId]; ok {
 		dataUserID = fmt.Sprintf("%v", v)
 	} else if v, ok := resultData["userId"]; ok {
 		dataUserID = fmt.Sprintf("%v", v)

@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +13,6 @@ import (
 	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
-	"github.com/twbworld/agent/utils"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -53,8 +53,8 @@ var noGracePeriodReasons = []enum.TransferToHuman{
 }
 
 func NewActionService() ActionService {
-	a := &actionService{}
-	a.UpdateTransferKeywords(global.Config.Ai.TransferKeywords)
+	a := new(actionService)
+	a.UpdateTransferKeywords(global.Config().Ai.TransferKeywords)
 	return a
 }
 
@@ -74,9 +74,9 @@ func (a *actionService) AssignConversationByRules(ctx context.Context, conversat
 		return // 服务未初始化
 	}
 
-	preSalesID := global.Config.Chatwoot.Teams.PreSalesID
-	afterSalesID := global.Config.Chatwoot.Teams.AfterSalesID
-	defaultID := global.Config.Chatwoot.Teams.DefaultID
+	preSalesID := global.Config().Chatwoot.Teams.PreSalesID
+	afterSalesID := global.Config().Chatwoot.Teams.AfterSalesID
+	defaultID := global.Config().Chatwoot.Teams.DefaultID
 
 	var targetTeamID int
 
@@ -114,14 +114,14 @@ func (a *actionService) TransferToHuman(ctx context.Context, ConversationID uint
 	}
 
 	// 提前激活“人工模式宽限期”，确保在转为人工后，后续消息不会被AI立即接管
-	a.ActivateHumanModeGracePeriod(context.Background(), ConversationID)
+	a.ActivateHumanModeGracePeriod(ctx, ConversationID)
 
 	// 同步设置宽限期标志
-	gracePeriod := time.Duration(global.Config.Ai.TransferGracePeriod) * time.Second
-	if gracePeriod > 0 && utils.InSlice(noGracePeriodReasons, remark) == -1 {
+	gracePeriod := time.Duration(global.Config().Ai.TransferGracePeriod) * time.Second
+	if gracePeriod > 0 && !slices.Contains(noGracePeriodReasons, remark) {
 		if global.RedisClient != nil {
 			key := fmt.Sprintf("%s%d", redis.KeyPrefixTransferGracePeriod, ConversationID)
-			if err := global.RedisClient.Set(context.Background(), key, "1", gracePeriod).Err(); err != nil {
+			if err := global.RedisClient.Set(ctx, key, "1", gracePeriod).Err(); err != nil {
 				global.Log.Warnf("[action]为会话 %d 设置转人工宽限期标志失败: %v", ConversationID, err)
 			}
 		}
@@ -129,7 +129,7 @@ func (a *actionService) TransferToHuman(ctx context.Context, ConversationID uint
 
 	// 确定提示消息内容
 	userMessage := ""
-	if utils.InSlice(noGracePeriodReasons, remark) != -1 {
+	if slices.Contains(noGracePeriodReasons, remark) {
 		userMessage = string(enum.ReplyMsgTransferSuccess)
 	} else {
 		userMessage = string(enum.ReplyMsgAiRetrying)
@@ -143,7 +143,7 @@ func (a *actionService) TransferToHuman(ctx context.Context, ConversationID uint
 	// 只有当有内容需要发送时，才去抢锁
 	if userMessage != "" && global.RedisClient != nil {
 		cooldownKey := fmt.Sprintf("%s%d", redis.KeyPrefixTransferMsgSent, ConversationID)
-		ttlSeconds := global.Config.Ai.TransferMsgCooldown
+		ttlSeconds := global.Config().Ai.TransferMsgCooldown
 		if ttlSeconds <= 0 {
 			ttlSeconds = 300
 		}
@@ -324,7 +324,7 @@ func (a *actionService) CheckAndSendProductCard(ctx context.Context, conversatio
 			a.sendProductCard(ctx, conversationID, attrs)
 
 			// 更新Redis记录，设置过期时间
-			ttl := time.Duration(global.Config.Ai.ItemCardTTL) * time.Second
+			ttl := time.Duration(global.Config().Ai.ItemCardTTL) * time.Second
 			if ttl > 0 {
 				if err := global.RedisClient.Set(ctx, key, attrs.GoodsID, ttl).Err(); err != nil {
 					global.Log.Warnf("更新会话 %d 最后发送商品ID失败: %v", conversationID, err)
@@ -345,7 +345,7 @@ func (a *actionService) CheckAndSendProductCard(ctx context.Context, conversatio
 		if lastSentOrderID != attrs.OrderID {
 			global.Log.Debugf("为会话 %d 发送订单 %s 的信息卡片 (上次: %s)", conversationID, attrs.OrderID, lastSentOrderID)
 			// a.sendOrderCard(conversationID, attrs) // 预留
-			ttl := time.Duration(global.Config.Ai.ItemCardTTL) * time.Second
+			ttl := time.Duration(global.Config().Ai.ItemCardTTL) * time.Second
 			if ttl > 0 {
 				if err := global.RedisClient.Set(ctx, key, attrs.OrderID, ttl).Err(); err != nil {
 					global.Log.Warnf("更新会话 %d 最后发送订单ID失败: %v", conversationID, err)
@@ -356,11 +356,11 @@ func (a *actionService) CheckAndSendProductCard(ctx context.Context, conversatio
 }
 
 func (a *actionService) ActivateHumanModeGracePeriod(ctx context.Context, conversationID uint) {
-	if global.Config.Ai.HumanModeGracePeriod <= 0 {
+	if global.Config().Ai.HumanModeGracePeriod <= 0 {
 		return
 	}
 	key := fmt.Sprintf("%s%d", redis.KeyPrefixHumanModeActive, conversationID)
-	ttl := time.Duration(global.Config.Ai.HumanModeGracePeriod) * time.Second
+	ttl := time.Duration(global.Config().Ai.HumanModeGracePeriod) * time.Second
 	err := global.RedisClient.Set(ctx, key, "1", ttl).Err()
 	if err != nil {
 		global.Log.Warnf("为会话 %d 设置人工模式宽限期失败: %v", conversationID, err)
@@ -368,11 +368,11 @@ func (a *actionService) ActivateHumanModeGracePeriod(ctx context.Context, conver
 }
 
 func (a *actionService) RefreshHumanModeGracePeriod(ctx context.Context, conversationID uint) {
-	if global.Config.Ai.HumanModeGracePeriod <= 0 {
+	if global.Config().Ai.HumanModeGracePeriod <= 0 {
 		return
 	}
 	key := fmt.Sprintf("%s%d", redis.KeyPrefixHumanModeActive, conversationID)
-	ttl := time.Duration(global.Config.Ai.HumanModeGracePeriod) * time.Second
+	ttl := time.Duration(global.Config().Ai.HumanModeGracePeriod) * time.Second
 	// 使用 Expire 刷新过期时间，仅当 key 存在时生效
 	updated, err := global.RedisClient.Expire(ctx, key, ttl).Result()
 	if err != nil {

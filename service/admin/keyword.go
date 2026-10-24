@@ -17,6 +17,7 @@ import (
 	"github.com/twbworld/agent/internal/llm"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
+	serviceCommon "github.com/twbworld/agent/service/common"
 	"github.com/twbworld/agent/task"
 	"github.com/twbworld/agent/utils"
 	"golang.org/x/sync/errgroup"
@@ -38,11 +39,12 @@ type KeywordService interface {
 
 type keywordService struct {
 	taskManager *task.Manager
+	async       serviceCommon.AsyncService
 }
 
 // NewKeywordService 创建 KeywordService 实例。
-func NewKeywordService(tm *task.Manager) KeywordService {
-	return &keywordService{taskManager: tm}
+func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService) KeywordService {
+	return &keywordService{taskManager: tm, async: async}
 }
 
 func (s *keywordService) ListItems(ctx context.Context) ([]*common.KnowledgeItem, error) {
@@ -134,7 +136,11 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 		}
 		// 异步执行旧条目的缓存清理
 		if len(deletedResponses) > 0 {
-			go s.purgeLocalCaches(context.Background(), deletedResponses)
+			s.async.GoSafe(func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				s.purgeLocalCaches(bgCtx, deletedResponses)
+			})
 		}
 	}
 
@@ -164,15 +170,17 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 
 	// 3. 对刚刚创建的条目执行“实时精准更新”
 	if len(createdResponses) > 0 {
-		go func() {
-			if err := s.taskManager.ProcessAndCacheResponses(context.Background(), createdResponses); err != nil {
+		s.async.GoSafe(func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := s.taskManager.ProcessAndCacheResponses(bgCtx, createdResponses); err != nil {
 				global.Log.Errorf("UpsertItem后执行实时精准缓存失败: %v", err)
 			}
-		}()
+		})
 	}
 
 	// 4. 调度一个延迟后的“延迟重同步校准”任务
-	debounceDelay := time.Duration(global.Config.Ai.KeywordReloadDebounce) * time.Second
+	debounceDelay := time.Duration(global.Config().Ai.KeywordReloadDebounce) * time.Second
 	s.taskManager.DebounceKeywordReload(debounceDelay)
 
 	return nil
@@ -199,7 +207,7 @@ func (s *keywordService) DeleteItem(ctx context.Context, itemID string) error {
 }
 
 func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.GenerateQuestionRequest) (*common.GenerateQuestionResponse, error) {
-	if global.LlmService == nil {
+	if global.LLMService == nil {
 		return nil, errors.New("LLM 服务未初始化")
 	}
 
@@ -227,10 +235,10 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 	}
 
 	// 使用结构化输出调用小模型
-	respMsg, err := global.LlmService.Chat(ctx, &llm.ChatRequest{
+	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
 		Size:         enum.ModelSmall,
 		SystemPrompt: prompt,
-		Messages: []common.LlmMessage{
+		Messages: []common.LLMMessage{
 			{Role: openai.ChatMessageRoleUser, Content: req.Context},
 		},
 		SchemaName:      enum.SchemaNameGenerateQuestion,
@@ -272,7 +280,7 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 }
 
 func (s *keywordService) ForceSync(ctx context.Context) error {
-	return s.taskManager.KeywordReloader()
+	return s.taskManager.KeywordReloader(ctx)
 }
 
 // --- 辅助方法 ---
@@ -349,7 +357,7 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 			global.Log.Debugf("精准清理内存缓存: %v", shortCodesToDel)
 
 			// 清理 Redis
-			if _, err := dao.App.KeywordsDb.DeleteKeywordsFromRedis(gCtx, shortCodesToDel); err != nil {
+			if _, err := dao.App.KeywordsDB.DeleteKeywordsFromRedis(gCtx, shortCodesToDel); err != nil {
 				return fmt.Errorf("精准清理 Redis 失败: %w", err)
 			}
 			global.Log.Debugf("精准清理 Redis 缓存: %v", shortCodesToDel)
@@ -358,9 +366,9 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 	}
 
 	// 清理 ChromaDB
-	if len(vectorIDsToDel) > 0 && global.VectorDb != nil {
+	if len(vectorIDsToDel) > 0 && global.VectorDB != nil {
 		g.Go(func() error {
-			if _, err := dao.App.VectorDb.DeleteByIDs(gCtx, vectorIDsToDel); err != nil {
+			if _, err := dao.App.VectorDB.DeleteByIDs(gCtx, vectorIDsToDel); err != nil {
 				return fmt.Errorf("精准清理 ChromaDB 失败: %w", err)
 			}
 			global.Log.Debugf("精准清理 ChromaDB 缓存: %v", vectorIDsToDel)
@@ -373,8 +381,8 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 
 // parseShortCode 从 short_code 字符串中解析类型和文本。
 func (s *keywordService) parseShortCode(shortCode string) (qType enum.KeywordType, qText string) {
-	hybridPrefix := global.Config.Ai.HybridPrefix
-	semanticPrefix := global.Config.Ai.SemanticPrefix
+	hybridPrefix := global.Config().Ai.HybridPrefix
+	semanticPrefix := global.Config().Ai.SemanticPrefix
 
 	if hybridPrefix != "" && strings.HasPrefix(shortCode, hybridPrefix) {
 		return enum.KeywordTypeHybrid, strings.TrimPrefix(shortCode, hybridPrefix)
@@ -389,9 +397,9 @@ func (s *keywordService) parseShortCode(shortCode string) (qType enum.KeywordTyp
 func (s *keywordService) buildShortCode(qType string, qText string) string {
 	switch enum.KeywordType(qType) {
 	case enum.KeywordTypeHybrid:
-		return global.Config.Ai.HybridPrefix + qText
+		return global.Config().Ai.HybridPrefix + qText
 	case enum.KeywordTypeSemantic:
-		return global.Config.Ai.SemanticPrefix + qText
+		return global.Config().Ai.SemanticPrefix + qText
 	default: // EXACT
 		return qText
 	}

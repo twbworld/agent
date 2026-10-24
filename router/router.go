@@ -18,10 +18,10 @@ func Start(ginServer *gin.Engine) {
 
 	ginServer.Use(middleware.CorsHandle(), middleware.OptionsMethod) //全局中间件
 
-	ginServer.StaticFile("/favicon.ico", global.Config.StaticDir+"/favicon.ico")
-	ginServer.StaticFile("/robots.txt", global.Config.StaticDir+"/robots.txt")
-	ginServer.LoadHTMLGlob(global.Config.StaticDir + "/*.html")
-	ginServer.StaticFS("/static", http.Dir(global.Config.StaticDir))
+	ginServer.StaticFile("/favicon.ico", global.Config().StaticDir+"/favicon.ico")
+	ginServer.StaticFile("/robots.txt", global.Config().StaticDir+"/robots.txt")
+	ginServer.LoadHTMLGlob(global.Config().StaticDir + "/*.html")
+	ginServer.StaticFS("/static", http.Dir(global.Config().StaticDir))
 
 	// 错误处理路由
 	errorRoutes := []string{"404.html", "40x.html", "50x.html"}
@@ -48,35 +48,36 @@ func Start(ginServer *gin.Engine) {
 
 	v1 := ginServer.Group("api/v1")
 	{
-		v1.POST("/chat", controller.Api.UserApiGroup.ChatApi.HandleWebhook)
-		v1.POST("/mcp/reload", controller.Api.UserApiGroup.BaseApi.Reload)
+		v1.POST("/chat", controller.User.ChatApi.HandleWebhook)
+		v1.POST("/mcp/reload", controller.User.BaseApi.Reload)
+		v1.POST("/tg/:token", middleware.ValidatorTGBot, controller.Admin.BotApi.Webhook)
 
 		// 知识库管理页面的 API 路由
 		adminRoutes := v1.Group("/admin")
 		// 为所有 admin 接口添加鉴权中间件
-		adminRoutes.Use(middleware.AuthCheck)
+		adminRoutes.Use(middleware.ValidatorAdminApi)
 		{
 			keywordRoutes := adminRoutes.Group("/keywords")
 			{
-				keywordRoutes.GET("", controller.Api.AdminApiGroup.KeywordApi.ListItems)
-				keywordRoutes.POST("", controller.Api.AdminApiGroup.KeywordApi.UpsertItem)
-				keywordRoutes.DELETE("/:id", controller.Api.AdminApiGroup.KeywordApi.DeleteItem)
-				keywordRoutes.POST("/generate-questions", controller.Api.AdminApiGroup.KeywordApi.GenerateQuestions)
-				keywordRoutes.POST("/force-sync", controller.Api.AdminApiGroup.KeywordApi.ForceSync)
+				keywordRoutes.GET("", controller.Admin.KeywordApi.ListItems)
+				keywordRoutes.POST("", controller.Admin.KeywordApi.UpsertItem)
+				keywordRoutes.DELETE("/:id", controller.Admin.KeywordApi.DeleteItem)
+				keywordRoutes.POST("/generate-questions", controller.Admin.KeywordApi.GenerateQuestions)
+				keywordRoutes.POST("/force-sync", controller.Admin.KeywordApi.ForceSync)
 			}
-			adminRoutes.POST("/upload/image", controller.Api.AdminApiGroup.UploadApi.UploadImage)
+			adminRoutes.POST("/upload/image", controller.Admin.UploadApi.UploadImage)
 
-			adminRoutes.POST("/dashboard/details", controller.Api.AdminApiGroup.DashboardApi.GetDashboardDetails)
+			adminRoutes.POST("/dashboard/details", controller.Admin.DashboardApi.GetDashboardDetails)
 		}
 	}
 
 	// 知识库管理 HTML 页面路由, 增加页面鉴权
-	ginServer.GET("/keyword", middleware.PageAuthCheck, func(ctx *gin.Context) {
+	ginServer.GET("/keyword", middleware.ValidatorPage, func(ctx *gin.Context) {
 		ctx.HTML(http.StatusOK, "keyword.html", nil)
 	})
 
 	// Chatwoot仪表板应用 HTML 页面路由; 在chatwoot下"集成方式-仪表板应用"配置的, 用于在客服会话界面展示的页面, 增加页面鉴权
-	ginServer.GET("/admin/dashboard", middleware.PageAuthCheck, func(ctx *gin.Context) {
+	ginServer.GET("/admin/dashboard", middleware.ValidatorPage, func(ctx *gin.Context) {
 		ctx.HTML(http.StatusOK, "dashboard.html", nil)
 	})
 

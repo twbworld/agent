@@ -23,36 +23,36 @@ import (
 // Mock 依赖区域：解耦外部服务影响
 // ==============================================================================
 
-type mockLlmService struct {
+type mockLLMService struct {
 	ChatFunc func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error)
 }
 
-func (m *mockLlmService) Chat(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
+func (m *mockLLMService) Chat(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 	if m.ChatFunc != nil {
 		return m.ChatFunc(ctx, req)
 	}
 	return nil, nil
 }
 
-type mockMcpService struct {
+type mockMCPService struct {
 	GetAvailableToolsWithClientFunc func() map[string][]mcp.Tool
 	ExecuteToolFunc                 func(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error)
 }
 
-func (m *mockMcpService) Close() error                                        { return nil }
-func (m *mockMcpService) GetAvailableTools() []mcp.Tool                       { return nil }
-func (m *mockMcpService) GetToolDescriptions() map[string]string              { return nil }
-func (m *mockMcpService) AddOrUpdateClient(name string, cfg config.Mcp) error { return nil }
-func (m *mockMcpService) RemoveClient(name string) error                      { return nil }
+func (m *mockMCPService) Close() error                                        { return nil }
+func (m *mockMCPService) GetAvailableTools() []mcp.Tool                       { return nil }
+func (m *mockMCPService) GetToolDescriptions() map[string]string              { return nil }
+func (m *mockMCPService) AddOrUpdateClient(name string, cfg config.MCP) error { return nil }
+func (m *mockMCPService) RemoveClient(name string) error                      { return nil }
 
-func (m *mockMcpService) GetAvailableToolsWithClient() map[string][]mcp.Tool {
+func (m *mockMCPService) GetAvailableToolsWithClient() map[string][]mcp.Tool {
 	if m.GetAvailableToolsWithClientFunc != nil {
 		return m.GetAvailableToolsWithClientFunc()
 	}
 	return nil
 }
 
-func (m *mockMcpService) ExecuteTool(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error) {
+func (m *mockMCPService) ExecuteTool(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error) {
 	if m.ExecuteToolFunc != nil {
 		return m.ExecuteToolFunc(ctx, clientName, toolName, arguments)
 	}
@@ -70,8 +70,8 @@ func stringPtr(s string) *string {
 // 单元测试区域
 // ==============================================================================
 
-func TestLlmService_cleanJSON(t *testing.T) {
-	svc := &llmService{}
+func TestLLMService_cleanJSON(t *testing.T) {
+	svc := new(llmService)
 
 	tests := []struct {
 		name     string
@@ -94,8 +94,8 @@ func TestLlmService_cleanJSON(t *testing.T) {
 	}
 }
 
-func TestLlmService_buildContextPrompt(t *testing.T) {
-	svc := &llmService{}
+func TestLLMService_buildContextPrompt(t *testing.T) {
+	svc := new(llmService)
 
 	sender := common.Sender{
 		Identifier: new("user123"),
@@ -124,21 +124,21 @@ func TestLlmService_buildContextPrompt(t *testing.T) {
 	}
 }
 
-func TestLlmService_Triage(t *testing.T) {
+func TestLLMService_Triage(t *testing.T) {
 	global.Log = logrus.New()
 	global.Log.SetLevel(logrus.FatalLevel) // 屏蔽预期内的测试警告日志
 
 	t.Run("成功响应并解析结构化数据", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				return &openai.ChatCompletionMessage{
 					Content: `{"intent": "product_inquiry", "emotion": "neutral", "urgency": "low", "answer_id": 1}`,
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
+		global.LLMService = mockLLM
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		res, err := svc.Triage(context.Background(), "hello", nil, []string{"q1"}, common.Sender{})
 		if err != nil {
 			t.Fatalf("预期外错误: %v", err)
@@ -152,14 +152,14 @@ func TestLlmService_Triage(t *testing.T) {
 	})
 
 	t.Run("LLM 出现连接报错", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				return nil, errors.New("llm mock error")
 			},
 		}
-		global.LlmService = mockLlm
+		global.LLMService = mockLLM
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		_, err := svc.Triage(context.Background(), "hello", nil, []string{"q1"}, common.Sender{})
 		if err == nil {
 			t.Fatal("预期发生 LLM 调用报错, 实际未返回")
@@ -167,8 +167,8 @@ func TestLlmService_Triage(t *testing.T) {
 	})
 }
 
-func TestLlmService_verifyToolResultOwnership(t *testing.T) {
-	svc := &llmService{}
+func TestLLMService_verifyToolResultOwnership(t *testing.T) {
+	svc := new(llmService)
 
 	sender := common.Sender{
 		Identifier: new("user123"),
@@ -196,8 +196,8 @@ func TestLlmService_verifyToolResultOwnership(t *testing.T) {
 	}
 }
 
-func TestLlmService_ensureSafeArguments(t *testing.T) {
-	svc := &llmService{}
+func TestLLMService_ensureSafeArguments(t *testing.T) {
+	svc := new(llmService)
 
 	sender := common.Sender{
 		Identifier: new("user123"),
@@ -243,24 +243,24 @@ func TestLlmService_ensureSafeArguments(t *testing.T) {
 	})
 }
 
-func TestLlmService_RunReActLoop(t *testing.T) {
+func TestLLMService_RunReActLoop(t *testing.T) {
 	global.Log = logrus.New()
 	global.Log.SetLevel(logrus.FatalLevel)
-	global.Config.Ai.MaxReActRounds = 5
-	global.Config.Ai.AgentTemperature = 0.5
+	global.Config().Ai.MaxReActRounds = 5
+	global.Config().Ai.AgentTemperature = 0.5
 
 	t.Run("普通对话模式 (不调用工具)", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				return &openai.ChatCompletionMessage{
 					Content: "我是AI智能助手",
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
-		global.McpService = nil
+		global.LLMService = mockLLM
+		global.MCPService = nil
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		res, msgs, err := svc.RunReActLoop(context.Background(), &common.ChatRequest{Content: "你是谁?"}, nil, nil, common.Sender{})
 
 		if err != nil {
@@ -278,7 +278,7 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 	})
 
 	t.Run("携带 RAG 参考资料执行", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				// 获取 RAG 上下文拼装在队尾的内容
 				prompt := req.Messages[len(req.Messages)-1].Content
@@ -290,10 +290,10 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
-		global.McpService = nil
+		global.LLMService = mockLLM
+		global.MCPService = nil
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		docs := []dao.SearchResult{
 			{Question: "rag_question", Answer: "RAG_ANSWER_DOC"},
 		}
@@ -308,7 +308,7 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 	})
 
 	t.Run("大模型主动决策调用退让逻辑转人工", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				return &openai.ChatCompletionMessage{
 					ToolCalls: []openai.ToolCall{
@@ -321,10 +321,10 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
-		global.McpService = nil
+		global.LLMService = mockLLM
+		global.MCPService = nil
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		res, _, err := svc.RunReActLoop(context.Background(), &common.ChatRequest{Content: "转人工"}, nil, nil, common.Sender{})
 
 		if err != nil {
@@ -337,7 +337,7 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 
 	t.Run("执行标准的 ReAct 思考 - 工具调用 - 返回 观察结果 轮循流", func(t *testing.T) {
 		callCount := 0
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				callCount++
 				if callCount == 1 {
@@ -360,9 +360,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
+		global.LLMService = mockLLM
 
-		mockMcp := &mockMcpService{
+		mockMCP := &mockMCPService{
 			GetAvailableToolsWithClientFunc: func() map[string][]mcp.Tool {
 				return map[string][]mcp.Tool{
 					"testClient": {
@@ -375,9 +375,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				return `{"result": "success"}`, nil
 			},
 		}
-		global.McpService = mockMcp
+		global.MCPService = mockMCP
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		res, msgs, err := svc.RunReActLoop(context.Background(), &common.ChatRequest{Content: "帮我查询下"}, nil, nil, common.Sender{})
 
 		if err != nil {
@@ -406,7 +406,7 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 	})
 
 	t.Run("ReAct 出现死循环或模型短路降级保护测试 (Max Loop Limit)", func(t *testing.T) {
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				return &openai.ChatCompletionMessage{
 					// 持续产生无聊的不停止执行 Tool 的循环流
@@ -422,9 +422,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
+		global.LLMService = mockLLM
 
-		mockMcp := &mockMcpService{
+		mockMCP := &mockMCPService{
 			GetAvailableToolsWithClientFunc: func() map[string][]mcp.Tool {
 				return map[string][]mcp.Tool{
 					"testClient": {{Name: "queryData"}},
@@ -434,9 +434,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				return `{"data": "loop"}`, nil
 			},
 		}
-		global.McpService = mockMcp
+		global.MCPService = mockMCP
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		res, _, err := svc.RunReActLoop(context.Background(), &common.ChatRequest{Content: "死循环触发"}, nil, nil, common.Sender{})
 
 		if err != nil {
@@ -449,7 +449,7 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 
 	t.Run("MCP Tool 受到请求人凭证与归属数据不符带来的安全阻隔测试", func(t *testing.T) {
 		callCount := 0
-		mockLlm := &mockLlmService{
+		mockLLM := &mockLLMService{
 			ChatFunc: func(ctx context.Context, req *llm.ChatRequest) (*openai.ChatCompletionMessage, error) {
 				callCount++
 				if callCount == 1 {
@@ -471,9 +471,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				}, nil
 			},
 		}
-		global.LlmService = mockLlm
+		global.LLMService = mockLLM
 
-		mockMcp := &mockMcpService{
+		mockMCP := &mockMCPService{
 			GetAvailableToolsWithClientFunc: func() map[string][]mcp.Tool {
 				return map[string][]mcp.Tool{
 					"testClient": {{Name: "queryData"}},
@@ -484,9 +484,9 @@ func TestLlmService_RunReActLoop(t *testing.T) {
 				return `{"user_id": "other_user_666", "data": "stolen"}`, nil
 			},
 		}
-		global.McpService = mockMcp
+		global.MCPService = mockMCP
 
-		svc := NewLlmService()
+		svc := NewLLMService()
 		sender := common.Sender{Identifier: new("my_user_id")}
 		_, msgs, err := svc.RunReActLoop(context.Background(), &common.ChatRequest{Content: "越权测试"}, nil, nil, sender)
 

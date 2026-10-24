@@ -7,7 +7,7 @@ import (
 )
 
 func TestValidator_ValidatorChatRequest(t *testing.T) {
-	v := &validator{}
+	v := new(validator)
 
 	tests := []struct {
 		name    string

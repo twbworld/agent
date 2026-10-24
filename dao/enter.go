@@ -1,6 +1,7 @@
 package dao
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -11,37 +12,32 @@ import (
 var (
 	DB      *sqlx.DB
 	CanLock bool     //是否支持锁(FOR UPDATE)
-	App     *DbGroup = new(DbGroup)
-	utils   *dbUtils = new(dbUtils)
+	App     *DBGroup = new(DBGroup)
 )
 
-type DbGroup struct {
-	KeywordsDb
-	VectorDb
+type DBGroup struct {
+	KeywordsDB
+	VectorDB
+	UsersDB
 }
 
-func Tx(fc func(tx *sqlx.Tx) error) (err error) {
-	panicked := true
-
-	tx, err := DB.Beginx()
+func Tx(ctx context.Context, fc func(tx *sqlx.Tx) error) (err error) {
+	tx, err := DB.BeginTxx(ctx, nil)
 	if err != nil {
-		err = fmt.Errorf("系统错误[jjhokp9]%s", err)
-		return
+		return fmt.Errorf("系统错误(开启事务失败): %w", err)
 	}
+
 	defer func() {
 		if r := recover(); r != nil {
 			tx.Rollback()
-			panic(r)
-		} else if panicked || err != nil {
+			panic(r) // 保留 Panic 原味抛出
+		} else if err != nil {
 			tx.Rollback()
+		} else {
+			err = tx.Commit()
 		}
 	}()
 
-	if err = fc(tx); err == nil {
-		panicked = false
-		return tx.Commit()
-	}
-
-	panicked = false
+	err = fc(tx)
 	return
 }

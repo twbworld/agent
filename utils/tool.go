@@ -1,19 +1,21 @@
 package utils
 
 import (
-	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
+	"maps"
 	"math"
-	"math/big"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+	"uuid"
 )
 
 type timeNumber interface {
@@ -105,40 +107,31 @@ func ListToMap(list any, key string) map[string]any {
 	}
 
 	res := make(map[string]any, v.Len())
-	for i := 0; i < v.Len(); i++ {
+	for i := range v.Len() {
 		item := v.Index(i).Interface()
 		itemValue := reflect.ValueOf(item)
 		keyValue := itemValue.FieldByName(key)
 		if keyValue.IsValid() && keyValue.Kind() == reflect.String {
-			res[keyValue.String()] = item
+			if strVal, ok := reflect.TypeAssert[string](keyValue); ok {
+				res[strVal] = item
+			} else {
+				res[keyValue.String()] = item
+			}
 		}
 	}
 
 	return res
 }
 
-// 判断值是否在切片中
-func InSlice[T comparable](slice []T, value T) int {
-	for i, item := range slice {
-		if item == value {
-			return i
-		}
-	}
-	return -1
-}
-
 // 判断一个字符串是否包含多个子字符串中的任意一个
 func ContainsAny(str string, substrs []string) bool {
-	for _, substr := range substrs {
-		if strings.Contains(str, substr) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(substrs, func(s string) bool {
+		return strings.Contains(str, s)
+	})
 }
 
 // 取两个切片的交集
-func Union[T string | Number](slice1, slice2 []T) []T {
+func Intersect[T string | Number](slice1, slice2 []T) []T {
 	// 创建一个空的哈希集合用于存储第一个切片的元素
 	set1 := make(map[T]struct{})
 	for _, elem := range slice1 {
@@ -153,13 +146,7 @@ func Union[T string | Number](slice1, slice2 []T) []T {
 		}
 	}
 
-	// 将交集哈希集合中的所有元素转换为一个切片
-	result := make([]T, 0, len(intersectionSet))
-	for elem := range intersectionSet {
-		result = append(result, elem)
-	}
-
-	return result
+	return slices.Collect(maps.Keys(intersectionSet))
 }
 
 // 生成文件路径和文件名
@@ -169,22 +156,28 @@ func ReadyFile(staticDir string, loc *time.Location, fileExt ...string) (string,
 		ext = fileExt[0]
 	}
 
-	n, err := crand.Int(crand.Reader, big.NewInt(100))
-	if err != nil {
-		return "", ""
-	}
-
-	return filepath.Join(staticDir, time.Now().In(loc).Format("2006/01/")) + "/", Hash(strconv.FormatInt(time.Now().UnixNano()+n.Int64(), 10))[:10] + ext
+	return filepath.Join(staticDir, time.Now().In(loc).Format("2006/01/")) + "/", uuid.NewV7().String()[:10] + ext
 }
 
-// GetTTLWithJitter 为缓存TTL增加随机抖动，防止缓存雪崩
-func GetTTLWithJitter(baseTTLInSeconds int64) time.Duration {
-	if baseTTLInSeconds <= 0 {
-		return 0
+// CopyFile 复制文件并自动创建目标路径目录
+func CopyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
 	}
-	// 添加一个最多为基础TTL 10% 的随机抖动
-	jitter := rand.Int63n(baseTTLInSeconds / 10)
-	return time.Duration(baseTTLInSeconds+jitter) * time.Second
+	defer in.Close()
+
+	if err := Mkdir(dst); err != nil {
+		return err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	_, err = io.Copy(out, in)
+	return err
 }
 
 // ParseDateFromLogFileName 从日志文件名中解析日期
@@ -203,4 +196,32 @@ func ParseDateFromLogFileName(filename string, loc *time.Location) (time.Time, b
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+// GetTTLWithJitter 为缓存TTL增加随机抖动，防止缓存雪崩
+func GetTTLWithJitter(baseTTLInSeconds int64) time.Duration {
+	if baseTTLInSeconds <= 0 {
+		return 0
+	}
+	jitter := rand.Int64N(baseTTLInSeconds / 10)
+	return time.Duration(baseTTLInSeconds+jitter) * time.Second
+}
+
+// Debouncer 并发安全的防抖器
+type Debouncer struct {
+	mu    sync.Mutex
+	timer *time.Timer
+}
+
+func NewDebouncer() *Debouncer {
+	return &Debouncer{}
+}
+
+func (d *Debouncer) Do(delay time.Duration, f func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+	d.timer = time.AfterFunc(delay, f)
 }

@@ -1,10 +1,17 @@
 package initialize
 
 import (
+	"cmp"
+	"context"
+	"time"
+
 	"github.com/robfig/cron/v3"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/task"
 )
+
+// DefaultCronJobTimeout 默认定时任务超时时间
+const DefaultCronJobTimeout = 5 * time.Minute
 
 func (i *Initializer) timerStart(taskManager *task.Manager) error {
 	i.cron = cron.New([]cron.Option{
@@ -17,7 +24,7 @@ func (i *Initializer) timerStart(taskManager *task.Manager) error {
 		return err
 	}
 
-	if err := i.startCronJob(func() error { return taskManager.McpCapabilitiesReloader() }, "*/35 * * * *"); err != nil {
+	if err := i.startCronJob(func(ctx context.Context) error { return taskManager.MCPCapabilitiesReloader(ctx) }, "*/30 * * * *", 1*time.Minute); err != nil {
 		return err
 	}
 
@@ -31,18 +38,19 @@ func (i *Initializer) timerStart(taskManager *task.Manager) error {
 }
 
 func (i *Initializer) timerStop() {
-	if i.cron == nil {
-		global.Log.Warnln("定时器未启动")
-		return
+	if i.cron != nil {
+		i.cron.Stop()
 	}
-	i.cron.Stop()
-	global.Log.Infoln("定时器停止成功")
 }
 
 // 启动一个新的定时任务
-func (i *Initializer) startCronJob(task func() error, schedule string) error {
+func (i *Initializer) startCronJob(task func(ctx context.Context) error, schedule string, timeouts ...time.Duration) error {
+	timeout := cmp.Or(append(timeouts, DefaultCronJobTimeout)...)
 	_, err := i.cron.AddFunc(schedule, func() {
-		if err := task(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		if err := task(ctx); err != nil {
 			global.Log.Errorf("定时任务执行失败 [%s]: %v", schedule, err)
 		}
 	})

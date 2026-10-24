@@ -2,10 +2,12 @@ package initialize
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 
 	"github.com/robfig/cron/v3"
+	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/task"
 	"golang.org/x/sync/errgroup"
@@ -19,56 +21,102 @@ type Initializer struct {
 	taskManager    *task.Manager
 }
 
+func (i *Initializer) Action(ctx context.Context, action string, taskManager *task.Manager) error {
+	global.Log.Infof("开始执行后台任务: %s", action)
+
+	switch action {
+	case "keyword":
+		return taskManager.KeywordReloader(ctx)
+	case "mcp":
+		//测试mcp可用
+		return taskManager.MCPCapabilitiesReloader(ctx)
+	default:
+		return fmt.Errorf("未知的任务参数: '%s', 可选值: keyword, mcp", action)
+	}
+}
+
 // Run 并发执行所有核心服务的初始化
-func (i *Initializer) Run() error {
-	eg, _ := errgroup.WithContext(context.Background())
+func (i *Initializer) Run(ctx context.Context) error {
+	eg, egCtx := errgroup.WithContext(ctx)
 
-	// 关键任务，失败会终止程序
-	// eg.Go(i.dbStart)
-	eg.Go(i.initChatwoot)
-	eg.Go(i.initRedis)
+	// 关键任务, 失败会终止程序
+	eg.Go(func() error {
+		return i.initRedis(egCtx)
+	})
+	eg.Go(func() error {
+		return i.initChatwoot(egCtx)
+	})
 
-	// 非关键任务，失败只打印日志，不影响启动
+	// 非关键任务, 不影响启动, 仅做服务降级和记录日志
 	eg.Go(func() error {
-		_ = i.initVectorDb()
+		if err := i.initNotify(egCtx); err != nil {
+			global.Log.Warnf("通知服务初始化失败: %v", err)
+		}
 		return nil
 	})
 	eg.Go(func() error {
-		_ = i.initLlm()
+		if err := i.initDB(egCtx); err != nil {
+			global.Log.Warnf("数据库服务初始化失败: %v", err)
+		}
 		return nil
 	})
 	eg.Go(func() error {
-		_ = i.initLlmEmbedding()
+		if err := i.initVectorDB(egCtx); err != nil {
+			global.Log.Warnf("向量数据库服务初始化失败，语义搜索将不可用: %v", err)
+		}
 		return nil
 	})
 	eg.Go(func() error {
-		_ = i.initMcp()
+		if err := i.initLLM(egCtx); err != nil {
+			global.Log.Warnf("LLM服务初始化失败: %v", err)
+		}
 		return nil
 	})
 	eg.Go(func() error {
-		_ = i.initOss()
+		if err := i.initLLMEmbedding(egCtx); err != nil {
+			global.Log.Warnf("向量化模型服务初始化失败: %v", err)
+		}
 		return nil
 	})
+	eg.Go(func() error {
+		if err := i.initMCP(egCtx); err != nil {
+			global.Log.Warnf("MCP服务初始化失败，动态能力将受限: %v", err)
+		}
+		return nil
+	})
+	eg.Go(func() error {
+		if err := i.initStorage(egCtx); err != nil {
+			global.Log.Warnf("存储服务初始化失败，上传功能将不可用: %v", err)
+		}
+		return nil
+	})
+
+	if err := eg.Wait(); err != nil {
+		return err
+	}
 
 	return eg.Wait()
 }
 
 // Close 优雅地关闭和释放所有资源
 func (i *Initializer) Close() {
-	if i.mcpClose() == nil {
-		global.Log.Info("MCP客户端已关闭")
+	if global.Notifier != nil {
+		_ = i.notifyClose()
 	}
-	if i.ossClose() == nil {
-		global.Log.Info("OSS客户端已关闭")
+	if global.MCPService != nil {
+		_ = i.mcpClose()
 	}
-	if i.vectorDbClose() == nil {
-		global.Log.Info("VectorDb客户端已关闭")
+	if global.StorageService != nil {
+		_ = i.storageClose()
 	}
-	if i.redisClose() == nil {
-		global.Log.Info("Redis客户端已关闭")
+	if global.VectorDB != nil {
+		_ = i.vectorDBClose()
 	}
-	if i.dbClose() == nil {
-		global.Log.Infof("%s已关闭", global.Config.Database.Type)
+	if global.RedisClient != nil {
+		_ = i.redisClose()
+	}
+	if dao.DB != nil {
+		_ = i.dbClose()
 	}
 	i.timerStop()
 	_ = i.logClose()
@@ -79,17 +127,9 @@ func (i *Initializer) logClose() error {
 	var lastErr error
 	for _, closer := range i.logFileClosers {
 		if err := closer.Close(); err != nil {
-			// 记录最后一个错误，但继续尝试关闭其他文件
+			// 记录最后一个错误, 但继续尝试关闭其他文件
 			lastErr = err
 		}
 	}
 	return lastErr
-}
-
-// StartSystem 启动系统级服务，如定时器和数据加载
-func (i *Initializer) StartSystem(taskManager *task.Manager) {
-	if err := i.timerStart(taskManager); err != nil {
-		panic(err)
-	}
-	i.loadData(taskManager)
 }

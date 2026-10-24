@@ -17,7 +17,7 @@ func (p *DashboardApi) GetDashboardDetails(ctx *gin.Context) {
 		return
 	}
 
-	details, err := service.Service.AdminServiceGroup.DashboardService.GetDetails(ctx, req.UserID, req.GoodsID, req.OrderID)
+	details, err := service.Admin.DashboardService.GetDetails(ctx.Request.Context(), req.UserID, req.GoodsID, req.OrderID)
 	if err != nil {
 		common.Fail(ctx, err.Error())
 		return

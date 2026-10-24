@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 
 func main() {
 	startTime := time.Now()
-
 	taskManager := task.NewManager()
 	initSvc := initialize.New(taskManager)
 
@@ -19,9 +19,11 @@ func main() {
 		panic(fmt.Sprintf("初始化时区失败: %v", err))
 	}
 
-	if err := initSvc.InitLog(); err != nil {
+	if err := initSvc.InitAppLog(); err != nil {
 		panic(fmt.Sprintf("初始化日志失败[fbvk89]: %v", err))
 	}
+
+	defer initSvc.Close()
 
 	defer func() {
 		if p := recover(); p != nil {
@@ -29,38 +31,24 @@ func main() {
 		}
 	}()
 
-	if err := initSvc.Run(); err != nil {
-		global.Log.Fatalf("关键服务初始化失败，程序终止: %v", err)
-	}
-	defer initSvc.Close()
+	ctxInit, cancelInit := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancelInit()
 
-	initSvc.InitLogger()
+	if err := initSvc.Run(ctxInit); err != nil {
+		global.Log.Errorf("关键服务初始化失败，程序终止: %v", err)
+		return
+	}
 
 	if initialize.Act != "" {
-		dispatchAction(initialize.Act, taskManager)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		if err := initSvc.Action(ctx, initialize.Act, taskManager); err != nil {
+			global.Log.Errorf("后台任务 '%s' 执行失败: %v", initialize.Act, err)
+		} else {
+			global.Log.Infof("后台任务 '%s' 执行成功", initialize.Act)
+		}
 		return
 	}
 
-	initialize.Start(initSvc, taskManager, startTime)
-}
-
-func dispatchAction(action string, taskManager *task.Manager) {
-	global.Log.Infof("开始执行后台任务: %s", action)
-	var err error
-	switch action {
-	case "keyword":
-		err = taskManager.KeywordReloader()
-	case "mcp":
-		//测试mcp可用
-		err = taskManager.McpCapabilitiesReloader()
-	default:
-		fmt.Println("未知的任务参数, 可选值: keyword, mcp")
-		return
-	}
-
-	if err == nil {
-		global.Log.Infof("后台任务 '%s' 执行成功", action)
-	} else {
-		global.Log.Errorf("后台任务 '%s' 执行失败: %v", action, err)
-	}
+	initialize.Start(ctxInit, initSvc, taskManager, startTime)
 }

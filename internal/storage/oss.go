@@ -1,4 +1,4 @@
-package oss
+package storage
 
 import (
 	"bytes"
@@ -15,26 +15,21 @@ import (
 	"github.com/twbworld/agent/utils"
 )
 
-// Service 定义对象存储服务的接口
-type Service interface {
-	// UploadFile 上传 multipart 表单中的文件，并返回对象键。
-	UploadFile(file *multipart.FileHeader) (string, error)
-	// GetURL 为给定的对象键生成可公开访问的 URL。
-	GetURL(objectKey string) string
-	// Close 关闭底层客户端连接。
-	Close() error
-}
-
-type aliyunOssService struct {
+type ossClient struct {
 	client   *oss.Client
-	config   config.Oss
-	location *time.Location // 注入时区信息
+	config   config.Storage
+	location *time.Location
 }
 
-// NewClient 创建一个新的 OSS 服务客户端。
+// NewOSSClient 创建一个新的 Storage 服务客户端。
 // location 用于注入时区信息。
-func NewClient(cfg config.Oss, location *time.Location) (Service, error) {
-	// OSS SDK 的 Endpoint 不包含协议头，如果配置中包含了协议头，需要去除
+func NewOSSClient(cfg config.Storage, location *time.Location) (Service, error) {
+	// 增加未使用时的开关检测
+	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKeyId == "" || cfg.AccessKeySecret == "" {
+		return &ossClient{config: cfg, location: location}, nil
+	}
+
+	// oss SDK 的 Endpoint 不包含协议头，如果配置中包含了协议头，需要去除
 	endpoint := cfg.Endpoint
 	if after, ok := strings.CutPrefix(endpoint, "http://"); ok {
 		endpoint = after
@@ -44,21 +39,25 @@ func NewClient(cfg config.Oss, location *time.Location) (Service, error) {
 
 	client, err := oss.New(endpoint, cfg.AccessKeyId, cfg.AccessKeySecret)
 	if err != nil {
-		return nil, fmt.Errorf("创建阿里云OSS客户端失败: %w", err)
+		return nil, fmt.Errorf("创建阿里云Storage客户端失败: %w", err)
 	}
 
-	return &aliyunOssService{
+	return &ossClient{
 		client:   client,
 		config:   cfg,
 		location: location,
 	}, nil
 }
 
-func (s *aliyunOssService) UploadFile(file *multipart.FileHeader) (string, error) {
+func (s *ossClient) UploadFile(file *multipart.FileHeader) (string, error) {
+	if s.client == nil {
+		return "", fmt.Errorf("Storage服务未启用")
+	}
+
 	// 注意：BucketName 已经更改为 Bucket
 	bucket, err := s.client.Bucket(s.config.Bucket)
 	if err != nil {
-		return "", fmt.Errorf("获取OSS Bucket失败: %w", err)
+		return "", fmt.Errorf("获取Storage Bucket失败: %w", err)
 	}
 
 	// 打开文件
@@ -84,13 +83,17 @@ func (s *aliyunOssService) UploadFile(file *multipart.FileHeader) (string, error
 	// 上传文件内容
 	err = bucket.PutObject(objectKey, bytes.NewReader(fileBytes)) // 修正：使用 bytes.NewReader
 	if err != nil {
-		return "", fmt.Errorf("上传文件到OSS失败: %w", err)
+		return "", fmt.Errorf("上传文件到Storage失败: %w", err)
 	}
 
 	return objectKey, nil
 }
 
-func (s *aliyunOssService) GetURL(objectKey string) string {
+func (s *ossClient) GetURL(objectKey string) string {
+	if s.client == nil {
+		return ""
+	}
+
 	if s.config.CdnDomain != "" {
 		// 如果 CdnDomain 已经包含协议，直接使用。
 		cdnURL, err := url.Parse(s.config.CdnDomain)
@@ -102,12 +105,12 @@ func (s *aliyunOssService) GetURL(objectKey string) string {
 		// 如果解析失败，回退到简单拼接
 		return fmt.Sprintf("%s/%s", strings.TrimSuffix(s.config.CdnDomain, "/"), strings.TrimPrefix(objectKey, "/"))
 	}
-	// 回退到原始OSS URL
+	// 回退到原始Storage URL
 	// 假设 s.config.Endpoint 是不带协议的域名
 	return fmt.Sprintf("https://%s.%s/%s", s.config.Bucket, s.config.Endpoint, objectKey)
 }
 
-func (s *aliyunOssService) Close() error {
+func (s *ossClient) Close() error {
 	// aliyun-oss-go-sdk v2/v3 客户端不需要显式关闭连接。
 	return nil
 }

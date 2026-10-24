@@ -236,26 +236,30 @@ type TransferToHumanRequest struct {
 }
 
 // Client 是Chatwoot API的客户端
-type Client struct {
-	BaseURL       string
-	AccountID     int
-	AgentApiToken string
-	BotApiToken   string
-	HttpClient    *http.Client
-	Logger        *logrus.Logger
+type client struct {
+	baseURL       string
+	accountID     int
+	agentApiToken string
+	botApiToken   string
+	httpClient    *http.Client
+	log           *logrus.Logger
 }
 
 // NewClient 创建一个新的Chatwoot客户端实例
 func NewClient(baseURL string, accountID int, agentApiToken, botApiToken string, logger *logrus.Logger) Service {
-	return &Client{
-		BaseURL:       baseURL,
-		AccountID:     accountID,
-		AgentApiToken: agentApiToken,
-		BotApiToken:   botApiToken,
-		HttpClient: &http.Client{
-			Timeout: 10 * time.Second, // 设置10秒超时
+	if baseURL == "" || agentApiToken == "" {
+		return nil
+	}
+
+	return &client{
+		baseURL:       baseURL,
+		accountID:     accountID,
+		agentApiToken: agentApiToken,
+		botApiToken:   botApiToken,
+		httpClient: &http.Client{
+			Timeout: 60 * time.Second,
 		},
-		Logger: logger,
+		log: logger,
 	}
 }
 
@@ -267,11 +271,18 @@ const (
 )
 
 // sendRequest 是一个通用的请求发送函数，用于处理所有与Chatwoot API的交互
-func (c *Client) sendRequest(ctx context.Context, method, path string, token tokenType, requestBody, responsePayload any) error {
+func (c *client) sendRequest(ctx context.Context, method, path string, token tokenType, requestBody, responsePayload any) error {
+	if c.httpClient == nil {
+		if c.log != nil {
+			c.log.Debugln("Chatwoot服务未启用，跳过API请求")
+		}
+		return nil
+	}
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	url := fmt.Sprintf("%s%s", c.BaseURL, path)
+	url := fmt.Sprintf("%s%s", c.baseURL, path)
 
 	var bodyReader io.Reader
 	if requestBody != nil {
@@ -289,12 +300,12 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, token tok
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if token == agentToken {
-		req.Header.Set("api_access_token", c.AgentApiToken)
+		req.Header.Set("api_access_token", c.agentApiToken)
 	} else {
-		req.Header.Set("api_access_token", c.BotApiToken)
+		req.Header.Set("api_access_token", c.botApiToken)
 	}
 
-	resp, err := c.HttpClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("发送API请求失败: %w", err)
 	}
@@ -314,8 +325,8 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, token tok
 	return nil
 }
 
-func (c *Client) GetAccountDetails(ctx context.Context) (*AccountDetails, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d", c.AccountID)
+func (c *client) GetAccountDetails(ctx context.Context) (*AccountDetails, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d", c.accountID)
 	var accountDetails AccountDetails
 	err := c.sendRequest(ctx, "GET", path, agentToken, nil, &accountDetails)
 	if err != nil {
@@ -324,8 +335,8 @@ func (c *Client) GetAccountDetails(ctx context.Context) (*AccountDetails, error)
 	return &accountDetails, nil
 }
 
-func (c *Client) GetCannedResponses(ctx context.Context) ([]CannedResponse, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses", c.AccountID)
+func (c *client) GetCannedResponses(ctx context.Context) ([]CannedResponse, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses", c.accountID)
 	var responses []CannedResponse
 	err := c.sendRequest(ctx, "GET", path, agentToken, nil, &responses)
 	if err != nil {
@@ -334,8 +345,8 @@ func (c *Client) GetCannedResponses(ctx context.Context) ([]CannedResponse, erro
 	return responses, nil
 }
 
-func (c *Client) CreateCannedResponse(ctx context.Context, shortCode, content string) (*CannedResponse, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses", c.AccountID)
+func (c *client) CreateCannedResponse(ctx context.Context, shortCode, content string) (*CannedResponse, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses", c.accountID)
 	payload := map[string]string{
 		"short_code": shortCode,
 		"content":    content,
@@ -348,8 +359,8 @@ func (c *Client) CreateCannedResponse(ctx context.Context, shortCode, content st
 	return &response, nil
 }
 
-func (c *Client) UpdateCannedResponse(ctx context.Context, id int, shortCode, content string) (*CannedResponse, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses/%d", c.AccountID, id)
+func (c *client) UpdateCannedResponse(ctx context.Context, id int, shortCode, content string) (*CannedResponse, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses/%d", c.accountID, id)
 	payload := map[string]string{
 		"short_code": shortCode,
 		"content":    content,
@@ -362,13 +373,13 @@ func (c *Client) UpdateCannedResponse(ctx context.Context, id int, shortCode, co
 	return &response, nil
 }
 
-func (c *Client) DeleteCannedResponse(ctx context.Context, id int) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses/%d", c.AccountID, id)
+func (c *client) DeleteCannedResponse(ctx context.Context, id int) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses/%d", c.accountID, id)
 	return c.sendRequest(ctx, "DELETE", path, agentToken, nil, nil)
 }
 
-func (c *Client) CreatePrivateNote(ctx context.Context, conversationID uint, content string) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.AccountID, conversationID)
+func (c *client) CreatePrivateNote(ctx context.Context, conversationID uint, content string) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.accountID, conversationID)
 	notePayload := CreatePrivateNoteRequest{
 		Content:     content,
 		MessageType: MessageTypeOutgoing,
@@ -377,8 +388,8 @@ func (c *Client) CreatePrivateNote(ctx context.Context, conversationID uint, con
 	return c.sendRequest(ctx, "POST", path, botToken, notePayload, nil)
 }
 
-func (c *Client) CreateConversation(ctx context.Context, sourceID string) (uint, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations", c.AccountID)
+func (c *client) CreateConversation(ctx context.Context, sourceID string) (uint, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations", c.accountID)
 	payload := CreateConversationRequest{
 		SourceID: sourceID,
 	}
@@ -391,27 +402,27 @@ func (c *Client) CreateConversation(ctx context.Context, sourceID string) (uint,
 	return response.ID, nil
 }
 
-func (c *Client) SetConversationStatus(ctx context.Context, conversationID uint, status ConversationStatus) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/toggle_status", c.AccountID, conversationID)
+func (c *client) SetConversationStatus(ctx context.Context, conversationID uint, status ConversationStatus) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/toggle_status", c.accountID, conversationID)
 	payload := TransferToHumanRequest{
 		Status: status,
 	}
 	return c.sendRequest(ctx, "POST", path, agentToken, payload, nil)
 }
 
-func (c *Client) ToggleTypingStatus(ctx context.Context, conversationID uint, status string) error {
+func (c *client) ToggleTypingStatus(ctx context.Context, conversationID uint, status string) error {
 	if status != "on" && status != "off" {
 		return fmt.Errorf("无效的输入状态: %s", status)
 	}
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/toggle_typing_status", c.AccountID, conversationID)
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/toggle_typing_status", c.accountID, conversationID)
 	payload := ToggleTypingRequest{
 		TypingStatus: status,
 	}
 	return c.sendRequest(ctx, "POST", path, agentToken, payload, nil)
 }
 
-func (c *Client) CreateMessage(ctx context.Context, conversationID uint, content string) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.AccountID, conversationID)
+func (c *client) CreateMessage(ctx context.Context, conversationID uint, content string) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.accountID, conversationID)
 	payload := CreateMessageRequest{
 		Content:     content,
 		MessageType: MessageTypeOutgoing, // 代表是机器人或客服发出的消息
@@ -423,8 +434,8 @@ func (c *Client) CreateMessage(ctx context.Context, conversationID uint, content
 
 // content 给客服看的文本
 // cardItems 给客户看的卡片
-func (c *Client) CreateCardMessage(ctx context.Context, conversationID uint, content string, cardItems []CardItem) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.AccountID, conversationID)
+func (c *client) CreateCardMessage(ctx context.Context, conversationID uint, content string, cardItems []CardItem) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", c.accountID, conversationID)
 	payload := CreateMessageRequest{
 		Content:     content,
 		MessageType: MessageTypeOutgoing,
@@ -437,7 +448,7 @@ func (c *Client) CreateCardMessage(ctx context.Context, conversationID uint, con
 	return c.sendRequest(ctx, "POST", path, botToken, payload, nil)
 }
 
-func (c *Client) GetConversationMessages(ctx context.Context, accountID, conversationID uint) ([]Message, error) {
+func (c *client) GetConversationMessages(ctx context.Context, accountID, conversationID uint) ([]Message, error) {
 	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/messages", accountID, conversationID)
 	var response ConversationMessagesResponse
 	err := c.sendRequest(ctx, "GET", path, agentToken, nil, &response)
@@ -447,8 +458,8 @@ func (c *Client) GetConversationMessages(ctx context.Context, accountID, convers
 	return response.Payload, nil
 }
 
-func (c *Client) GetContactConversations(ctx context.Context, contactID uint) ([]ConversationSummary, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/contacts/%d/conversations", c.AccountID, contactID)
+func (c *client) GetContactConversations(ctx context.Context, contactID uint) ([]ConversationSummary, error) {
+	path := fmt.Sprintf("/api/v1/accounts/%d/contacts/%d/conversations", c.accountID, contactID)
 	var response ContactConversationsResponse
 	err := c.sendRequest(ctx, "GET", path, agentToken, nil, &response)
 	if err != nil {
@@ -457,8 +468,8 @@ func (c *Client) GetContactConversations(ctx context.Context, contactID uint) ([
 	return response.Payload, nil
 }
 
-func (c *Client) AssignTeam(ctx context.Context, conversationID uint, teamID int) error {
-	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/assignments", c.AccountID, conversationID)
+func (c *client) AssignTeam(ctx context.Context, conversationID uint, teamID int) error {
+	path := fmt.Sprintf("/api/v1/accounts/%d/conversations/%d/assignments", c.accountID, conversationID)
 	payload := AssignTeamRequest{
 		TeamID: teamID,
 	}

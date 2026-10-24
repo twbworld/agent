@@ -6,10 +6,8 @@ import (
 	"github.com/twbworld/agent/service/user"
 )
 
-type ServiceGroup struct {
-	UserServiceGroup   user.ServiceGroup
-	AdminServiceGroup  admin.ServiceGroup
-	CommonServiceGroup common.ServiceGroup
-}
-
-var Service = new(ServiceGroup)
+var (
+	User   user.ServiceGroup
+	Admin  admin.ServiceGroup
+	Common common.ServiceGroup
+)

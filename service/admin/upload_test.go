@@ -11,27 +11,27 @@ import (
 	"github.com/twbworld/agent/global"
 )
 
-// mockOssService 用于模拟 OSS 接口操作
-type mockOssService struct {
+// mockStorageService 用于模拟 Storage 接口操作
+type mockStorageService struct {
 	uploadFunc func(file *multipart.FileHeader) (string, error)
 	getUrlFunc func(objectKey string) string
 }
 
-func (m *mockOssService) UploadFile(file *multipart.FileHeader) (string, error) {
+func (m *mockStorageService) UploadFile(file *multipart.FileHeader) (string, error) {
 	if m.uploadFunc != nil {
 		return m.uploadFunc(file)
 	}
 	return "mock-key", nil
 }
 
-func (m *mockOssService) GetURL(objectKey string) string {
+func (m *mockStorageService) GetURL(objectKey string) string {
 	if m.getUrlFunc != nil {
 		return m.getUrlFunc(objectKey)
 	}
 	return "https://mock.cdn.com/" + objectKey
 }
 
-func (m *mockOssService) Close() error { return nil }
+func (m *mockStorageService) Close() error { return nil }
 
 // createTestFileHeader 是一个用于在内存中构建合规 *multipart.FileHeader 的辅助函数
 func createTestFileHeader(t *testing.T, filename string, content []byte) *multipart.FileHeader {
@@ -62,17 +62,17 @@ func TestUploadService_UploadImage(t *testing.T) {
 	// 模拟非法的文本文件头
 	txtHeader := []byte("这是一段普通的文本内容，并非图片格式")
 
-	t.Run("OSS未初始化拦截", func(t *testing.T) {
-		global.OssService = nil
+	t.Run("Storage未初始化拦截", func(t *testing.T) {
+		global.StorageService = nil
 		fh := createTestFileHeader(t, "test.png", pngHeader)
 		_, err := svc.UploadImage(fh)
-		if err == nil || err.Error() != "OSS 服务未配置或初始化失败" {
-			t.Errorf("期望错误: 'OSS 服务未配置或初始化失败'，实际得到: %v", err)
+		if err == nil || err.Error() != "Storage 服务未配置或初始化失败" {
+			t.Errorf("期望错误: 'Storage 服务未配置或初始化失败'，实际得到: %v", err)
 		}
 	})
 
 	t.Run("文件大小超限拦截", func(t *testing.T) {
-		global.OssService = &mockOssService{}
+		global.StorageService = new(mockStorageService)
 		fh := createTestFileHeader(t, "test.png", pngHeader)
 		fh.Size = MaxUploadSize + 1 // 强制把大小设为超限
 		_, err := svc.UploadImage(fh)
@@ -82,7 +82,7 @@ func TestUploadService_UploadImage(t *testing.T) {
 	})
 
 	t.Run("不支持的文件类型拦截", func(t *testing.T) {
-		global.OssService = &mockOssService{}
+		global.StorageService = new(mockStorageService)
 		fh := createTestFileHeader(t, "test.txt", txtHeader)
 		_, err := svc.UploadImage(fh)
 		if err == nil || !strings.Contains(err.Error(), "不支持的文件类型") {
@@ -91,7 +91,7 @@ func TestUploadService_UploadImage(t *testing.T) {
 	})
 
 	t.Run("上传流失败异常传递", func(t *testing.T) {
-		global.OssService = &mockOssService{
+		global.StorageService = &mockStorageService{
 			uploadFunc: func(file *multipart.FileHeader) (string, error) {
 				return "", errors.New("mock upload err")
 			},
@@ -104,7 +104,7 @@ func TestUploadService_UploadImage(t *testing.T) {
 	})
 
 	t.Run("成功上传并返回URL", func(t *testing.T) {
-		global.OssService = &mockOssService{
+		global.StorageService = &mockStorageService{
 			uploadFunc: func(file *multipart.FileHeader) (string, error) {
 				return "images/20260911/test.png", nil
 			},

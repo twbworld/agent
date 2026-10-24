@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches:
+    branches: #只允许分支(branches)类型的push, 否则遇到tags类型的push,当前workflow也会生效
       - '**'
-    paths-ignore:
+    paths-ignore: #不作为触发的文件
       - 'LICENSE'
       - 'Dockerfile'
       - 'README.md'
@@ -21,15 +21,15 @@ on:
 jobs:
   test:
     name: Run Go Tests and Build
-    uses: twbworld/proxy/.github/workflows/test.yaml@main
+    uses: ./.github/workflows/test.yaml
 
   review:
     needs: test
-    uses: twbworld/proxy/.github/workflows/review.yaml@main
+    uses: ./.github/workflows/review.yaml
+    secrets: inherit #传递所有secrets, 被调用的不需要接收
     permissions:
       contents: read
       security-events: write
-    secrets: inherit
 
   dependency-review:
     name: Check Dependencies for Vulnerabilities

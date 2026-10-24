@@ -1,16 +1,14 @@
 debug: false
 #本项目名称
-project_name: "mall-agent"
+project_name: mall-agent
 #gin监听的地址
 gin_addr: ":80"
 #访问项目的域名,端口默认80(如webhook所用)
 domain: "https://www.domain.com"
 #放置静态文件的目录
-static_dir: "static"
-# gin日志文件
-gin_log_path: "log/gin.log"
-# 运行日志文件
-run_log_path: "log/run.log"
+static_dir: static
+# 日志存储目录
+log_dir: ""
 # 日志保留天数 (默认为7天, 0表示不清理)
 log_retention_days: 7
 # 时区
@@ -24,22 +22,12 @@ auth:
   dashboard: ""
   # 商城后台嵌入页面的Token
   keyword: ""
-# 数据库配置
-database:
-  #数据库类型(sqlite3|mysql); 小应用sqlite3, 大应用mysql
-  type: sqlite
-  #sqlite文件路径
-  sqlite_path: "data.db"
-  # mysql地址
-  mysql_host: ""
-  # mysql端口
-  mysql_port: 3306
-  # mysql数据库名
-  mysql_dbname: ""
-  # mysql用户名
-  mysql_username: ""
-  # mysql密码
-  mysql_password: ""
+# Telegram聊天室配置 (可选)
+telegram:
+  # 聊天室token(BotFather创建)
+  token: "0123456789:AAxxxx"
+  # 用户id(userinfobot获取)
+  id: 123456789
 # Redis配置
 redis:
   addr: "127.0.0.1:6379"
@@ -51,23 +39,30 @@ redis:
   conversation_history_ttl: 3600
   # 获取会话历史记录锁的过期时间(秒)
   history_lock_expiry: 10
-chatwoot:
-  # Chatwoot部署地址
-  url: "http://127.0.0.1:3000"
-  # 店铺ID
-  account_id: 1
-  # 秘钥 (用于需要客服权限的操作, 如获取快捷回复, 转接人工等)
+# 数据库配置
+database:
+  #数据库类型(sqlite3|mysql); 小应用sqlite3, 大应用mysql
+  type: sqlite
+  #sqlite文件路径
+  sqlite_path: ""
+  # mysql地址
+  mysql_host: ""
+  # mysql端口
+  mysql_port: 3306
+  # mysql数据库名
+  mysql_dbname: ""
+  # mysql用户名
+  mysql_username: ""
+  # mysql密码
+  mysql_password: ""
+# 向量数据库配置
+vector_db:
+  # 服务地址
+  url: "http://127.0.0.1:8000"
+  # 认证Token
   auth: ""
-  # 机器人秘钥 (用于机器人回复消息, 切换输入状态等)
-  bot_auth: ""
-  # 客服团队ID配置
-  teams:
-    # 售前团队ID (商品咨询)
-    pre_sales_id: 0
-    # 售后团队ID (订单咨询)
-    after_sales_id: 0
-    # 默认兜底团队ID
-    default_id: 0
+  # 集合名称
+  collection_name: chatwoot_keywords
 # LLM配置, 最多可配3个, 小模型在前排序
 llm:
   - # LLM的大小, small|medium|large
@@ -95,21 +90,22 @@ llm_embedding:
   # LLM的api地址, "v1"结尾
   url: "http://127.0.0.1:11434/v1"
   # LLM模型名称
-  model: "qwen3-embedding:latest"
+  model:
+    "qwen3-embedding:latest"
     # LLM模型秘钥
   auth: ""
   # (秒)单个字符串向量化场景的超时时间
   timeout: 5
   # (秒)后台批量处理场景的超时时间
   batch_timeout: 60
-# 向量数据库配置
-vector_db:
-  # 服务地址
-  url: "http://127.0.0.1:8000"
-  # 认证Token
-  auth: ""
-  # 集合名称
-  collection_name: chatwoot_keywords
+# MCP服务配置
+mcp_servers:
+  # MCP服务命名
+  mcp_name:
+    # MCP服务的地址
+    url: "http://127.0.0.1:8080"
+    # MCP服务的认证Token
+    auth: ""
 # AI客服相关配置
 ai:
   # 提示词长度限制
@@ -163,25 +159,34 @@ ai:
     - 人工
     - 人工客服
     - 转人工
-# MCP服务配置
-mcp_servers:
-  # MCP服务命名
-  mcp_name:
-    # MCP服务的地址
-    url: "http://127.0.0.1:8080"
-    # MCP服务的认证Token
-    auth: ""
+chatwoot:
+  # Chatwoot部署地址
+  url: "http://127.0.0.1:3000"
+  # 店铺ID
+  account_id: 1
+  # 秘钥 (用于需要客服权限的操作, 如获取快捷回复, 转接人工等)
+  auth: ""
+  # 机器人秘钥 (用于机器人回复消息, 切换输入状态等)
+  bot_auth: ""
+  # 客服团队ID配置
+  teams:
+    # 售前团队ID (商品咨询)
+    pre_sales_id: 0
+    # 售后团队ID (订单咨询)
+    after_sales_id: 0
+    # 默认兜底团队ID
+    default_id: 0
 # 对象存储配置 (以阿里云为例)
-oss:
-  # OSS Endpoint, 无需协议头
-  endpoint: "oss-cn-guangzhou.aliyuncs.com"
-  # OSS Access Key ID
+storage:
+  # Storage Endpoint, 无需协议头
+  endpoint: "storage-cn-guangzhou.aliyuncs.com"
+  # Storage Access Key ID
   access_key_id: ""
-  # OSS Access Key Secret
+  # Storage Access Key Secret
   access_key_secret: ""
-  # OSS Bucket 名称
+  # Storage Bucket 名称
   bucket: ""
   # 文件在Bucket中的存储基础路径 (需要以 / 结尾)
   storage_path: "agent/"
-  # 用于访问的 CDN 域名 (可选, 为空则使用原始OSS域名), 需要包含协议头
+  # 用于访问的 CDN 域名 (可选, 为空则使用原始Storage域名), 需要包含协议头
   cdn_domain: "https://cdn.domain.com"

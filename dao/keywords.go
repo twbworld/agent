@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-	"unicode/utf8"
 
 	redisv8 "github.com/go-redis/redis/v8"
 	"github.com/twbworld/agent/global"
@@ -14,10 +13,10 @@ import (
 	"github.com/twbworld/agent/internal/redis"
 )
 
-type KeywordsDb struct{}
+type KeywordsDB struct{}
 
 // LoadAllKeywordsFromRedis 从Redis加载所有快捷回复
-func (d *KeywordsDb) LoadAllKeywordsFromRedis(ctx context.Context) ([]chatwoot.CannedResponse, error) {
+func (d *KeywordsDB) LoadAllKeywordsFromRedis(ctx context.Context) ([]chatwoot.CannedResponse, error) {
 	if global.RedisClient == nil {
 		return nil, errors.New("Redis客户端未初始化")
 	}
@@ -45,7 +44,7 @@ func (d *KeywordsDb) LoadAllKeywordsFromRedis(ctx context.Context) ([]chatwoot.C
 
 // SaveKeywordsToRedis 将快捷回复批量保存到Redis
 // 使用HSet一次性设置多个字段，覆盖现有数据
-func (d *KeywordsDb) SaveKeywordsToRedis(ctx context.Context, responses []chatwoot.CannedResponse) (int, error) {
+func (d *KeywordsDB) SaveKeywordsToRedis(ctx context.Context, responses []chatwoot.CannedResponse) (int, error) {
 	if global.RedisClient == nil {
 		return 0, errors.New("Redis客户端未初始化")
 	}
@@ -57,12 +56,6 @@ func (d *KeywordsDb) SaveKeywordsToRedis(ctx context.Context, responses []chatwo
 	// HSet key field1 value1 field2 value2 ...
 	args := make([]any, 0, len(responses)*2)
 	for _, resp := range responses {
-		// 检查 short_code 是否超出配置的长度限制
-		if utf8.RuneCountInString(resp.ShortCode) > int(global.Config.Ai.MaxShortCodeLength) {
-			global.Log.Warnf("short_code 超出长度限制，已跳过: %s", resp.ShortCode)
-			continue
-		}
-
 		jsonBytes, err := json.Marshal(resp)
 		if err != nil {
 			global.Log.Warnf("序列化快捷回复失败: %v, 数据: %+v", err, resp)
@@ -83,7 +76,7 @@ func (d *KeywordsDb) SaveKeywordsToRedis(ctx context.Context, responses []chatwo
 }
 
 // DeleteKeywordsFromRedis 从Redis删除指定的快捷回复
-func (d *KeywordsDb) DeleteKeywordsFromRedis(ctx context.Context, shortCodes []string) (int, error) {
+func (d *KeywordsDB) DeleteKeywordsFromRedis(ctx context.Context, shortCodes []string) (int, error) {
 	if global.RedisClient == nil {
 		return 0, errors.New("Redis客户端未初始化")
 	}
@@ -99,16 +92,15 @@ func (d *KeywordsDb) DeleteKeywordsFromRedis(ctx context.Context, shortCodes []s
 }
 
 // AcquireSyncLock 尝试获取Redis分布式锁
-func (d *KeywordsDb) AcquireSyncLock(ctx context.Context, agentID string) (bool, error) {
+func (d *KeywordsDB) AcquireSyncLock(ctx context.Context, agentID string, expiry time.Duration) (bool, error) {
 	if global.RedisClient == nil {
 		return false, errors.New("Redis客户端未初始化")
 	}
-	expiry := time.Duration(global.Config.Redis.LockExpiry) * time.Second
 	return global.RedisClient.SetNX(ctx, redis.KeySyncCannedResponsesLock, agentID, expiry).Result()
 }
 
 // ReleaseSyncLock 释放Redis分布式锁
-func (d *KeywordsDb) ReleaseSyncLock(ctx context.Context, agentID string) error {
+func (d *KeywordsDB) ReleaseSyncLock(ctx context.Context, agentID string) error {
 	if global.RedisClient == nil {
 		return errors.New("Redis客户端未初始化")
 	}

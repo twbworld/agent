@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/model/common"
@@ -11,7 +13,7 @@ import (
 type KeywordApi struct{}
 
 func (k *KeywordApi) ListItems(c *gin.Context) {
-	items, err := service.Service.AdminServiceGroup.KeywordService.ListItems(c)
+	items, err := service.Admin.KeywordService.ListItems(c.Request.Context())
 	if err != nil {
 		common.Fail(c, err.Error())
 		return
@@ -26,11 +28,11 @@ func (k *KeywordApi) UpsertItem(c *gin.Context) {
 		return
 	}
 
-	if err := service.Service.AdminServiceGroup.KeywordService.UpsertItem(c, &req); err != nil {
+	if err := service.Admin.KeywordService.UpsertItem(c.Request.Context(), &req); err != nil {
 		common.Fail(c, err.Error())
 		return
 	}
-	common.Success(c, nil)
+	common.SuccessEmpty(c)
 }
 
 func (k *KeywordApi) DeleteItem(c *gin.Context) {
@@ -40,11 +42,11 @@ func (k *KeywordApi) DeleteItem(c *gin.Context) {
 		return
 	}
 
-	if err := service.Service.AdminServiceGroup.KeywordService.DeleteItem(c, itemID); err != nil {
+	if err := service.Admin.KeywordService.DeleteItem(c.Request.Context(), itemID); err != nil {
 		common.Fail(c, err.Error())
 		return
 	}
-	common.Success(c, nil)
+	common.SuccessEmpty(c)
 }
 
 func (k *KeywordApi) GenerateQuestions(c *gin.Context) {
@@ -54,7 +56,7 @@ func (k *KeywordApi) GenerateQuestions(c *gin.Context) {
 		return
 	}
 
-	resp, err := service.Service.AdminServiceGroup.KeywordService.GenerateQuestions(c, &req)
+	resp, err := service.Admin.KeywordService.GenerateQuestions(c.Request.Context(), &req)
 	if err != nil {
 		common.Fail(c, err.Error())
 		return
@@ -63,11 +65,12 @@ func (k *KeywordApi) GenerateQuestions(c *gin.Context) {
 }
 
 func (k *KeywordApi) ForceSync(c *gin.Context) {
-	go func() {
-		// 异步触发同步任务，避免阻塞请求。
-		if err := service.Service.AdminServiceGroup.KeywordService.ForceSync(context.Background()); err != nil {
+	service.Common.AsyncService.GoSafe(func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := service.Admin.KeywordService.ForceSync(bgCtx); err != nil {
 			global.Log.Errorf("手动触发同步任务失败: %v", err)
 		}
-	}()
+	})
 	common.Success(c, "同步任务已在后台触发")
 }

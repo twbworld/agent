@@ -3,10 +3,13 @@ package redis
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/go-redis/redis/v8"
+	"github.com/sirupsen/logrus"
 	"github.com/twbworld/agent/model/common"
 )
 
@@ -28,7 +31,6 @@ const (
 
 var ErrNil = redis.Nil
 
-// Service 定义了Redis操作的接口
 type Service interface {
 	Close() error
 	Get(ctx context.Context, key string) *redis.StringCmd
@@ -41,11 +43,11 @@ type Service interface {
 	Expire(ctx context.Context, key string, expiration time.Duration) *redis.BoolCmd
 	Ping(ctx context.Context) *redis.StatusCmd
 	// 从Redis获取指定会话的聊天记录
-	GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LlmMessage, error)
+	GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error)
 	// 将聊天记录保存到Redis，并设置过期时间
-	SetConversationHistory(ctx context.Context, conversationID uint, history []common.LlmMessage, ttl time.Duration) error
+	SetConversationHistory(ctx context.Context, conversationID uint, history []common.LLMMessage, ttl time.Duration) error
 	// 向Redis中指定会话的聊天记录追加一条或多条新消息，并重置过期时间
-	AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LlmMessage) error
+	AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LLMMessage) error
 }
 
 type client struct {
@@ -53,7 +55,16 @@ type client struct {
 }
 
 // NewClient 创建一个新的Redis客户端实例
-func NewClient(addr, password string, db int) (Service, error) {
+func NewClient(ctx context.Context, addr, password string, db int, log *logrus.Logger) (*client, error) {
+	if addr == "" {
+		log.Warnln("redis服务未启动: 配置为空")
+		return nil, fmt.Errorf("redis配置为空")
+	}
+
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return nil, fmt.Errorf("配置错误: %w", err)
+	}
+
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     addr,
 		Password: password,
@@ -61,12 +72,14 @@ func NewClient(addr, password string, db int) (Service, error) {
 		PoolSize: 10, // 连接池大小
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	_, err := rdb.Ping(ctx).Result()
-	if err != nil {
-		return nil, fmt.Errorf("连接Redis失败: %w", err)
+	if _, err := rdb.Ping(pingCtx).Result(); err != nil {
+		if netErr, ok := errors.AsType[*net.OpError](err); ok {
+			return nil, fmt.Errorf("网络异常: %v", netErr.Error())
+		}
+		return nil, err
 	}
 
 	return &client{rdb: rdb}, nil
@@ -112,7 +125,7 @@ func (c *client) Ping(ctx context.Context) *redis.StatusCmd {
 	return c.rdb.Ping(ctx)
 }
 
-func (c *client) GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LlmMessage, error) {
+func (c *client) GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error) {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 	val, err := c.rdb.Get(ctx, key).Result()
 	if err == redis.Nil {
@@ -122,14 +135,14 @@ func (c *client) GetConversationHistory(ctx context.Context, conversationID uint
 		return nil, fmt.Errorf("从Redis获取聊天记录失败: %w", err)
 	}
 
-	var history []common.LlmMessage
+	var history []common.LLMMessage
 	if err := json.Unmarshal([]byte(val), &history); err != nil {
 		return nil, fmt.Errorf("反序列化聊天记录失败: %w", err)
 	}
 	return history, nil
 }
 
-func (c *client) SetConversationHistory(ctx context.Context, conversationID uint, history []common.LlmMessage, ttl time.Duration) error {
+func (c *client) SetConversationHistory(ctx context.Context, conversationID uint, history []common.LLMMessage, ttl time.Duration) error {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 	jsonBytes, err := json.Marshal(history)
 	if err != nil {
@@ -138,15 +151,15 @@ func (c *client) SetConversationHistory(ctx context.Context, conversationID uint
 	return c.rdb.Set(ctx, key, jsonBytes, ttl).Err()
 }
 
-func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LlmMessage) error {
+func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LLMMessage) error {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 
 	// 使用事务确保原子性
 	err := c.rdb.Watch(ctx, func(tx *redis.Tx) error {
 		val, err := tx.Get(ctx, key).Result()
-		var history []common.LlmMessage
+		var history []common.LLMMessage
 		if err == redis.Nil {
-			history = []common.LlmMessage{}
+			history = []common.LLMMessage{}
 		} else if err != nil {
 			return fmt.Errorf("从Redis获取聊天记录失败: %w", err)
 		} else {

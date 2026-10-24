@@ -1,21 +1,19 @@
 package user
 
-import "github.com/twbworld/agent/task"
-
 type ServiceGroup struct {
 	ActionService  ActionService
-	LlmService     LlmService
+	LLMService     LLMService
 	VectorService  VectorService
 	HistoryService HistoryService
 	Validator      Validator
 }
 
-func NewServiceGroup(taskManager *task.Manager) ServiceGroup {
+func NewServiceGroup() ServiceGroup {
 	return ServiceGroup{
 		ActionService:  NewActionService(),
-		LlmService:     NewLlmService(),
+		LLMService:     NewLLMService(),
 		VectorService:  NewVectorService(),
 		HistoryService: NewHistoryService(),
-		Validator:      &validator{},
+		Validator:      new(validator),
 	}
 }

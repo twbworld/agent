@@ -4,4 +4,5 @@ type ApiGroup struct {
 	DashboardApi
 	KeywordApi
 	UploadApi
+	BotApi
 }

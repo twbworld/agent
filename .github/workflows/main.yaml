@@ -7,16 +7,16 @@ on:
       - "v*.*"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }} # 确保同一标签只有一个工作流运行
+  cancel-in-progress: true # 取消正在进行的旧工作流
 
 jobs:
   test:
     name: Run Go Tests and Build
-    uses: twbworld/proxy/.github/workflows/test.yaml@main
+    uses: ./.github/workflows/test.yaml
 
   metadata:
-    name: Extract Docker Metadata
+    name: Extract Docker Metadata # 提取 Docker 镜像的元数据（标签、Labels）
     runs-on: ubuntu-latest
     needs: test
     outputs:
@@ -30,6 +30,7 @@ jobs:
       - name: Set ACR Registry and Image Name Variables
         id: set-acr-vars
         run: |
+          # 从 GitHub Actions 变量中获取 ACR 注册表地址
           REGISTRY_URL="${{ vars.ACR_REGISTRY }}"
           ACR_IMAGE_NAME_VAR="${{ vars.ACR_IMAGE_NAME }}"
           if [ -z "$ACR_IMAGE_NAME_VAR" ]; then
@@ -48,23 +49,23 @@ jobs:
             ${{ steps.set-acr-vars.outputs.registry-url != '' && format('{0}/{1}', steps.set-acr-vars.outputs.registry-url, steps.set-acr-vars.outputs.image-name) || '' }}
             ghcr.io/${{ github.repository }}
             ${{ vars.DOCKERHUB_USERNAME != '' && format('{0}/{1}', vars.DOCKERHUB_USERNAME, github.event.repository.name) || '' }}
-          tags: |
+          tags: | # 定义镜像标签策略
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha,format=short
-          labels: |
+          labels: | # 定义镜像 Labels
             org.opencontainers.image.source=${{ github.event.repository.html_url }}
 
   push-images:
     needs: [test, metadata]
     if: needs.metadata.outputs.image-tags
-    uses: twbworld/proxy/.github/workflows/push-images.yaml@main
+    uses: ./.github/workflows/push-images.yaml
+    secrets: inherit
     permissions:
       contents: read
       packages: write
       security-events: write
-    secrets: inherit
     with:
       image-tags: ${{ needs.metadata.outputs.image-tags }}
       image-labels: ${{ needs.metadata.outputs.image-labels }}

@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,17 +10,17 @@ import (
 	"github.com/twbworld/agent/model/config"
 )
 
-// McpCapabilitiesReloader 刷新所有或指定的 MCP 服务的能力。
+// MCPCapabilitiesReloader 刷新所有或指定的 MCP 服务的能力。
 // 如果没有提供 mcpName，它会遍历配置中定义的所有 MCP 服务器。
 // 如果提供了 mcpName，它只会刷新指定的 MCP 服务。
 // 这确保了代理对 MCP 能力的了解是最新的。
-func (m *Manager) McpCapabilitiesReloader(mcpName ...string) error {
-	if global.McpService == nil {
+func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string) error {
+	if global.MCPService == nil {
 		global.Log.Info("MCP服务未启用，跳过能力刷新任务")
 		return nil
 	}
 
-	mcpConfigs := global.Config.McpServers
+	mcpConfigs := global.Config().MCPServers
 	if len(mcpConfigs) == 0 {
 		global.Log.Info("未配置任何MCP服务，跳过能力刷新任务")
 		return nil
@@ -27,21 +28,21 @@ func (m *Manager) McpCapabilitiesReloader(mcpName ...string) error {
 
 	// 如果提供了mcpName且不为空，则只刷新指定的MCP
 	if len(mcpName) > 0 && mcpName[0] != "" {
-		targetMcpName := mcpName[0]
-		cfg, ok := mcpConfigs[targetMcpName]
+		targetMCPName := mcpName[0]
+		cfg, ok := mcpConfigs[targetMCPName]
 		if !ok {
-			err := fmt.Errorf("未在配置中找到名为 '%s' 的MCP服务,刷新操作已中止", targetMcpName)
+			err := fmt.Errorf("未在配置中找到名为 '%s' 的MCP服务,刷新操作已中止", targetMCPName)
 			global.Log.Warn(err)
 			return err
 		}
 
-		global.Log.Infof("开始刷新MCP服务 '%s' 的能力...", targetMcpName)
-		if err := global.McpService.AddOrUpdateClient(targetMcpName, cfg); err != nil {
-			finalError := fmt.Errorf("刷新MCP '%s' 能力时发生错误: %w", targetMcpName, err)
+		global.Log.Infof("开始刷新MCP服务 '%s' 的能力...", targetMCPName)
+		if err := global.MCPService.AddOrUpdateClient(ctx, targetMCPName, cfg); err != nil {
+			finalError := fmt.Errorf("刷新MCP '%s' 能力时发生错误: %w", targetMCPName, err)
 			global.Log.Warn(finalError)
 			return finalError
 		}
-		global.Log.Infof("MCP服务 '%s' 的能力刷新完成", targetMcpName)
+		global.Log.Infof("MCP服务 '%s' 的能力刷新完成", targetMCPName)
 		return nil
 	}
 
@@ -54,10 +55,16 @@ func (m *Manager) McpCapabilitiesReloader(mcpName ...string) error {
 
 	for name, cfg := range mcpConfigs {
 		wg.Add(1)
-		go func(name string, cfg config.Mcp) {
+		go func(name string, cfg config.MCP) {
 			defer wg.Done()
 			// AddOrUpdateClient 是线程安全的，它处理连接、发现工具和更新内部缓存的逻辑。
-			err := global.McpService.AddOrUpdateClient(name, cfg)
+			if ctx.Err() != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("MCP客户端 '%s' 刷新被取消: %w", name, ctx.Err()))
+				mu.Unlock()
+				return
+			}
+			err := global.MCPService.AddOrUpdateClient(ctx, name, cfg)
 			if err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("刷新MCP客户端 '%s' 失败: %w", name, err))

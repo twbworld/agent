@@ -8,14 +8,16 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/twbworld/agent/global"
+	"github.com/twbworld/agent/model/common"
 	"golang.org/x/sync/errgroup"
 )
 
 const (
-	// preferredMcpClient 是首选的MCP客户端名称
-	preferredMcpClient = "mall-mcp"
+	// preferredMCPClient 是首选的MCP客户端名称
+	preferredMCPClient = "mall-mcp"
 	// 工具名称
 	mcpToolQueryGoods     = "query_goods"
 	mcpToolQueryOrder     = "query_order"
@@ -27,7 +29,7 @@ const (
 )
 
 const (
-	McpArgUserId = "user_id"
+	MCPArgUserId = "user_id"
 )
 
 type DashboardService interface {
@@ -38,19 +40,19 @@ type DashboardService interface {
 type dashboardService struct{}
 
 func NewDashboardService() DashboardService {
-	return &dashboardService{}
+	return new(dashboardService)
 }
 
 func (s *dashboardService) getClientName() (string, error) {
 	var clientName string
-	// 优先使用preferredMcpClient客户端
-	if _, ok := global.Config.McpServers[preferredMcpClient]; ok {
-		clientName = preferredMcpClient
+	// 优先使用preferredMCPClient客户端
+	if _, ok := global.Config().MCPServers[preferredMCPClient]; ok {
+		clientName = preferredMCPClient
 	} else {
 		// 如果找不到，则回退到选择第一个可用的客户端，并发出警告
-		for name := range global.Config.McpServers {
+		for name := range global.Config().MCPServers {
 			clientName = name // 使用第一个可用的客户端名称
-			global.Log.Warnf("未找到首选的MCP客户端 '%s'，已回退到使用第一个可用的客户端 '%s'", preferredMcpClient, clientName)
+			global.Log.Warnf("未找到首选的MCP客户端 '%s'，已回退到使用第一个可用的客户端 '%s'", preferredMCPClient, clientName)
 			break
 		}
 	}
@@ -62,12 +64,8 @@ func (s *dashboardService) getClientName() (string, error) {
 }
 
 func (s *dashboardService) getGoodsDetails(ctx context.Context, clientName, goodsID string) (map[string]any, error) {
-	argsMap := map[string]any{
-		mcpArgGoodsId: goodsID,
-	}
-	arguments, _ := json.Marshal(argsMap)
-
-	resultStr, err := global.McpService.ExecuteTool(ctx, clientName, mcpToolQueryGoods, jsontext.Value(arguments))
+	arguments, _ := json.Marshal(common.ToolArgsQuery{GoodsID: goodsID})
+	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryGoods, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryGoods, err)
 	}
@@ -80,12 +78,8 @@ func (s *dashboardService) getGoodsDetails(ctx context.Context, clientName, good
 }
 
 func (s *dashboardService) getOrderDetails(ctx context.Context, clientName, orderID string) (map[string]any, error) {
-	argsMap := map[string]any{
-		mcpArgOrderId: orderID,
-	}
-	arguments, _ := json.Marshal(argsMap)
-
-	resultStr, err := global.McpService.ExecuteTool(ctx, clientName, mcpToolQueryOrder, jsontext.Value(arguments))
+	arguments, _ := json.Marshal(common.ToolArgsQuery{OrderID: orderID})
+	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryOrder, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryOrder, err)
 	}
@@ -98,14 +92,12 @@ func (s *dashboardService) getOrderDetails(ctx context.Context, clientName, orde
 }
 
 func (s *dashboardService) getOrderList(ctx context.Context, clientName, userID string) (map[string]any, error) {
-	argsMap := map[string]any{
-		McpArgUserId: userID,
-		"page_no":    1,
-		"page_size":  10,
-	}
-	arguments, _ := json.Marshal(argsMap)
-
-	resultStr, err := global.McpService.ExecuteTool(ctx, clientName, mcpToolQueryOrderList, jsontext.Value(arguments))
+	arguments, _ := json.Marshal(common.ToolArgsQuery{
+		UserID:   userID,
+		PageNo:   1,
+		PageSize: 10,
+	})
+	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryOrderList, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryOrderList, err)
 	}
@@ -118,12 +110,8 @@ func (s *dashboardService) getOrderList(ctx context.Context, clientName, userID 
 }
 
 func (s *dashboardService) getUserDetails(ctx context.Context, clientName, userID string) (map[string]any, error) {
-	argsMap := map[string]any{
-		McpArgUserId: userID,
-	}
-	arguments, _ := json.Marshal(argsMap)
-
-	resultStr, err := global.McpService.ExecuteTool(ctx, clientName, mcpToolQueryUser, jsontext.Value(arguments))
+	arguments, _ := json.Marshal(common.ToolArgsQuery{UserID: userID})
+	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryUser, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryUser, err)
 	}
@@ -136,7 +124,7 @@ func (s *dashboardService) getUserDetails(ctx context.Context, clientName, userI
 }
 
 func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orderID string) (map[string]any, error) {
-	if global.McpService == nil {
+	if global.MCPService == nil {
 		return nil, errors.New("MCP服务未初始化")
 	}
 
@@ -152,6 +140,8 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 	var mu sync.Mutex
 	data := make(map[string]any)
 	var firstErr error
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	g, gCtx := errgroup.WithContext(ctx)
 
 	if userID != "" {

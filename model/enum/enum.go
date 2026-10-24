@@ -1,10 +1,10 @@
 package enum
 
-type DbType string
+type DBType string
 
 const (
-	MYSQL  DbType = `mysql`
-	SQLITE DbType = `sqlite3`
+	MYSQL  DBType = `mysql`
+	SQLITE DBType = `sqlite3`
 )
 
 type Msg string
@@ -22,12 +22,12 @@ const (
 	AuthErrorCode ResCode = 2
 )
 
-type LlmSize string
+type LLMSize string
 
 const (
-	ModelSmall  LlmSize = "small"
-	ModelMedium LlmSize = "medium"
-	ModelLarge  LlmSize = "large"
+	ModelSmall  LLMSize = "small"
+	ModelMedium LLMSize = "medium"
+	ModelLarge  LLMSize = "large"
 )
 
 // KeywordType 定义了知识库中问题的匹配类型
@@ -125,7 +125,7 @@ const (
 	ReplyMsgTransferSuccess       ReplyMessage = "已为您转接人工客服，请稍候。无需重复发送消息。"
 	ReplyMsgUnsupportedAttachment ReplyMessage = "您发送的消息暂不支持智能客服处理，已为您转接人工客服。"
 	ReplyMsgPromptTooLong         ReplyMessage = "提问内容过长，已为您转接人工客服。"
-	ReplyMsgLlmError              ReplyMessage = "抱歉，智能客服遇到问题，已为您转接人工客服。"
+	ReplyMsgLLMError              ReplyMessage = "抱歉，智能客服遇到问题，已为您转接人工客服。"
 	ReplyMsgAiRetrying            ReplyMessage = "智能客服暂时无法处理您的问题，正在尝试进一步分析，请稍候。"
 	ReplyMsgOffTopic              ReplyMessage = "抱歉，作为商城专属客服，我只能回答与我们商城业务（如商品、订单、售后等）相关的问题哦。"
 )
@@ -142,4 +142,5 @@ type Tool string
 
 const (
 	ToolTransferToHuman Tool = "transfer_to_human"
+	ToolAddPrivateNote  Tool = "add_private_note"
 )

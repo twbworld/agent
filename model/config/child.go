@@ -1,23 +1,26 @@
 package config
 
+type Teams struct {
+	PreSalesID   int `mapstructure:"pre_sales_id" json:"pre_sales_id" yaml:"pre_sales_id"`
+	AfterSalesID int `mapstructure:"after_sales_id" json:"after_sales_id" yaml:"after_sales_id"`
+	DefaultID    int `mapstructure:"default_id" json:"default_id" yaml:"default_id"`
+}
+
+type modelConfig struct {
+	Url     string `mapstructure:"url" json:"url" yaml:"url"`
+	Model   string `mapstructure:"model" json:"model" yaml:"model"`
+	Auth    string `mapstructure:"auth" json:"auth" yaml:"auth"`
+	Timeout int64  `mapstructure:"timeout" json:"timeout" yaml:"timeout"`
+}
+
 type Auth struct {
 	Dashboard string `mapstructure:"dashboard" json:"dashboard" yaml:"dashboard"`
 	Keyword   string `mapstructure:"keyword" json:"keyword" yaml:"keyword"`
 }
 
-type Mcp struct {
-	Url  string `mapstructure:"url" json:"url" yaml:"url"`
-	Auth string `mapstructure:"auth" json:"auth" yaml:"auth"`
-}
-
-type Database struct {
-	Type          string `mapstructure:"type" json:"type" yaml:"type"`
-	SqlitePath    string `mapstructure:"sqlite_path" json:"sqlite_path" yaml:"sqlite_path"`
-	MysqlHost     string `mapstructure:"mysql_host" json:"mysql_host" yaml:"mysql_host"`
-	MysqlPort     string `mapstructure:"mysql_port" json:"mysql_port" yaml:"mysql_port"`
-	MysqlDbname   string `mapstructure:"mysql_dbname" json:"mysql_dbname" yaml:"mysql_dbname"`
-	MysqlUsername string `mapstructure:"mysql_username" json:"mysql_username" yaml:"mysql_username"`
-	MysqlPassword string `mapstructure:"mysql_password" json:"mysql_password" yaml:"mysql_password"`
+type Telegram struct {
+	Id    int64  `mapstructure:"id" json:"id" yaml:"id"`
+	Token string `mapstructure:"token" json:"token" yaml:"token"`
 }
 
 type Redis struct {
@@ -29,42 +32,36 @@ type Redis struct {
 	HistoryLockExpiry      int64  `mapstructure:"history_lock_expiry" json:"history_lock_expiry" yaml:"history_lock_expiry"`
 }
 
-type Teams struct {
-	PreSalesID   int `mapstructure:"pre_sales_id" json:"pre_sales_id" yaml:"pre_sales_id"`
-	AfterSalesID int `mapstructure:"after_sales_id" json:"after_sales_id" yaml:"after_sales_id"`
-	DefaultID    int `mapstructure:"default_id" json:"default_id" yaml:"default_id"`
+type Database struct {
+	Type          string `mapstructure:"type" json:"type" yaml:"type"`
+	SqlitePath    string `mapstructure:"sqlite_path" json:"sqlite_path" yaml:"sqlite_path"`
+	MysqlHost     string `mapstructure:"mysql_host" json:"mysql_host" yaml:"mysql_host"`
+	MysqlPort     string `mapstructure:"mysql_port" json:"mysql_port" yaml:"mysql_port"`
+	MysqlDBname   string `mapstructure:"mysql_dbname" json:"mysql_dbname" yaml:"mysql_dbname"`
+	MysqlUsername string `mapstructure:"mysql_username" json:"mysql_username" yaml:"mysql_username"`
+	MysqlPassword string `mapstructure:"mysql_password" json:"mysql_password" yaml:"mysql_password"`
 }
 
-type Chatwoot struct {
-	Url       string `mapstructure:"url" json:"url" yaml:"url"`
-	AccountId int64  `mapstructure:"account_id" json:"account_id" yaml:"account_id"`
-	Auth      string `mapstructure:"auth" json:"auth" yaml:"auth"`
-	BotAuth   string `mapstructure:"bot_auth" json:"bot_auth" yaml:"bot_auth"`
-	Teams     Teams  `mapstructure:"teams" json:"teams" yaml:"teams"`
+type VectorDB struct {
+	Url            string `mapstructure:"url" json:"url" yaml:"url"`
+	Auth           string `mapstructure:"auth" json:"auth" yaml:"auth"`
+	CollectionName string `mapstructure:"collection_name" json:"collection_name" yaml:"collection_name"`
 }
 
-type modelConfig struct {
-	Url     string `mapstructure:"url" json:"url" yaml:"url"`
-	Model   string `mapstructure:"model" json:"model" yaml:"model"`
-	Auth    string `mapstructure:"auth" json:"auth" yaml:"auth"`
-	Timeout int64  `mapstructure:"timeout" json:"timeout" yaml:"timeout"`
-}
-
-type Llm struct {
+type LLM struct {
 	modelConfig `mapstructure:",squash"`
 	Size        string   `mapstructure:"size" json:"size" yaml:"size"`
 	Temperature *float32 `mapstructure:"temperature" json:"temperature,omitempty" yaml:"temperature,omitempty"`
 }
 
-type LlmEmbedding struct {
+type LLMEmbedding struct {
 	modelConfig  `mapstructure:",squash"`
 	BatchTimeout int64 `mapstructure:"batch_timeout" json:"batch_timeout" yaml:"batch_timeout"`
 }
 
-type VectorDb struct {
-	Url            string `mapstructure:"url" json:"url" yaml:"url"`
-	Auth           string `mapstructure:"auth" json:"auth" yaml:"auth"`
-	CollectionName string `mapstructure:"collection_name" json:"collection_name" yaml:"collection_name"`
+type MCP struct {
+	Url  string `mapstructure:"url" json:"url" yaml:"url"`
+	Auth string `mapstructure:"auth" json:"auth" yaml:"auth"`
 }
 
 type Ai struct {
@@ -94,7 +91,15 @@ type Ai struct {
 	TransferKeywords          []string `mapstructure:"transfer_keywords" json:"transfer_keywords" yaml:"transfer_keywords"`
 }
 
-type Oss struct {
+type Chatwoot struct {
+	Url       string `mapstructure:"url" json:"url" yaml:"url"`
+	AccountId int64  `mapstructure:"account_id" json:"account_id" yaml:"account_id"`
+	Auth      string `mapstructure:"auth" json:"auth" yaml:"auth"`
+	BotAuth   string `mapstructure:"bot_auth" json:"bot_auth" yaml:"bot_auth"`
+	Teams     Teams  `mapstructure:"teams" json:"teams" yaml:"teams"`
+}
+
+type Storage struct {
 	Endpoint        string `mapstructure:"endpoint" json:"endpoint" yaml:"endpoint"`
 	AccessKeyId     string `mapstructure:"access_key_id" json:"access_key_id" yaml:"access_key_id"`
 	AccessKeySecret string `mapstructure:"access_key_secret" json:"access_key_secret" yaml:"access_key_secret"`

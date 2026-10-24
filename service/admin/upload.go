@@ -30,13 +30,13 @@ type uploadService struct{}
 
 // NewUploadService 创建一个新的 UploadService 实例
 func NewUploadService() UploadService {
-	return &uploadService{}
+	return new(uploadService)
 }
 
 // UploadImage 处理图片上传逻辑
 func (s *uploadService) UploadImage(file *multipart.FileHeader) (string, error) {
-	if global.OssService == nil {
-		return "", errors.New("OSS 服务未配置或初始化失败")
+	if global.StorageService == nil {
+		return "", errors.New("Storage 服务未配置或初始化失败")
 	}
 
 	// 1. 验证文件大小
@@ -69,13 +69,13 @@ func (s *uploadService) UploadImage(file *multipart.FileHeader) (string, error) 
 	}
 
 	// 3. 上传文件
-	objectKey, err := global.OssService.UploadFile(file)
+	objectKey, err := global.StorageService.UploadFile(file)
 	if err != nil {
 		return "", fmt.Errorf("上传文件失败: %w", err)
 	}
 
 	// 4. 返回完整 URL
-	url := global.OssService.GetURL(objectKey)
+	url := global.StorageService.GetURL(objectKey)
 
 	return url, nil
 }

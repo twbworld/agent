@@ -3,6 +3,8 @@ package user
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"time"
 
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
@@ -16,11 +18,26 @@ type VectorService interface {
 type vectorService struct{}
 
 func NewVectorService() VectorService {
-	return &vectorService{}
+	return new(vectorService)
 }
 
 func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchResult, error) {
-	results, err := dao.App.VectorDb.Search(ctx, query, int(global.Config.Ai.VectorSearchTopK))
+	if global.EmbeddingService == nil {
+		return nil, fmt.Errorf("向量化服务未初始化")
+	}
+
+	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config().LLMEmbedding.Timeout)*time.Second)
+	defer cancel()
+	queryEmbeddings, err := global.EmbeddingService.CreateEmbeddings(embedCtx, []string{query})
+	if err != nil {
+		return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
+	}
+	if len(queryEmbeddings) == 0 {
+		return nil, fmt.Errorf("未能为查询文本生成向量")
+	}
+
+	// 将生成的向量传入 DAO
+	results, err := dao.App.VectorDB.Search(ctx, queryEmbeddings[0], int(global.Config().Ai.VectorSearchTopK))
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil

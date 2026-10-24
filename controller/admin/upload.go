@@ -16,7 +16,7 @@ func (u *UploadApi) UploadImage(c *gin.Context) {
 		return
 	}
 
-	url, err := service.Service.AdminServiceGroup.UploadService.UploadImage(file)
+	url, err := service.Admin.UploadService.UploadImage(file)
 	if err != nil {
 		common.Fail(c, "上传失败: "+err.Error())
 		return

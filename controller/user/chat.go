@@ -15,7 +15,6 @@ import (
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/internal/chatwoot"
 	"github.com/twbworld/agent/internal/redis"
-	"github.com/twbworld/agent/utils"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/gin-gonic/gin"
@@ -59,9 +58,13 @@ func (c *ChatApi) HandleWebhook(ctx *gin.Context) {
 			if sourceID == "" && req.Contact.Identifier != nil {
 				sourceID = *req.Contact.Identifier
 			}
-			go c.handleWebWidgetTriggered(context.Background(), req.Contact.ID, sourceID, req.Contact.CustomAttributes)
+			service.Common.AsyncService.GoSafe(func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				c.handleWebWidgetTriggered(bgCtx, req.Contact.ID, sourceID, req.Contact.CustomAttributes)
+			})
 		}
-		common.Success(ctx, nil)
+		common.SuccessEmpty(ctx)
 
 	case chatwoot.EventMessageCreated:
 		// global.Log.Debugln(string(bb))
@@ -78,11 +81,13 @@ func (c *ChatApi) HandleWebhook(ctx *gin.Context) {
 			common.Fail(ctx, "参数无效")
 			return
 		}
-		go c.handleConversationResolved(req.ID)
-		common.Success(ctx, nil)
+		service.Common.AsyncService.GoSafe(func() {
+			c.handleConversationResolved(req.ID)
+		})
+		common.SuccessEmpty(ctx)
 
 	default:
-		common.Success(ctx, nil)
+		common.SuccessEmpty(ctx)
 	}
 }
 
@@ -107,7 +112,11 @@ func (c *ChatApi) handleWebWidgetTriggered(ctx context.Context, contactID uint, 
 			return
 		}
 		// 释放锁
-		defer global.RedisClient.Del(context.Background(), lockKey)
+		defer func() {
+			delCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			global.RedisClient.Del(delCtx, lockKey)
+		}()
 	}
 
 	conversations, err := global.ChatwootService.GetContactConversations(ctx, contactID)
@@ -150,19 +159,12 @@ func (c *ChatApi) handleWebWidgetTriggered(ctx context.Context, contactID uint, 
 
 	if targetConversationID > 0 {
 		// 并发执行上下文相关操作：发送卡片和分配团队
-		go func() {
-			defer func() {
-				if p := recover(); p != nil {
-					global.Log.Errorf("[handleWebWidgetTriggered-Action] panic: %v", p)
-				}
-			}()
+		service.Common.AsyncService.GoSafe(func() {
 			actionCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			// 发送卡片
-			service.Service.UserServiceGroup.ActionService.CheckAndSendProductCard(actionCtx, targetConversationID, attrs)
-			// 根据规则分配团队 (currentTeamID为nil，因为此事件中无法得知)
-			service.Service.UserServiceGroup.ActionService.AssignConversationByRules(actionCtx, targetConversationID, attrs, nil)
-		}()
+			service.User.ActionService.CheckAndSendProductCard(actionCtx, targetConversationID, attrs)
+			service.User.ActionService.AssignConversationByRules(actionCtx, targetConversationID, attrs, nil)
+		})
 	}
 }
 
@@ -178,7 +180,7 @@ func (c *ChatApi) handleMessageCreated(ctx *gin.Context, req common.ChatRequest)
 			// 如果消息时间距离现在超过 300秒 (5分钟)
 			if time.Since(parsedTime) > 300*time.Second {
 				global.Log.Debugf("忽略过期消息 ID: %d, 创建时间: %s", req.ID, req.CreatedAt)
-				common.Success(ctx, nil)
+				common.SuccessEmpty(ctx)
 				return
 			}
 		}
@@ -190,25 +192,29 @@ func (c *ChatApi) handleMessageCreated(ctx *gin.Context, req common.ChatRequest)
 		// 记录消息ID，保留10分钟，如果 Key 已存在则 SetNX 返回 false
 		if ok, err := global.RedisClient.SetNX(ctx.Request.Context(), msgKey, 1, 10*time.Minute).Result(); err == nil && !ok {
 			global.Log.Debugf("忽略重复消息(幂等性拦截) ID: %d", req.ID)
-			common.Success(ctx, nil)
+			common.SuccessEmpty(ctx)
 			return
 		}
 	}
 
 	// 处理"人工客服"消息: 将其计入Redis历史,并设置人工宽限期
 	if req.MessageType == chatwoot.MessageTypeOutgoing && req.Sender.Type == chatwoot.SenderUser {
-		service.Service.UserServiceGroup.ActionService.ActivateHumanModeGracePeriod(ctx.Request.Context(), req.Conversation.ID)
+		service.User.ActionService.ActivateHumanModeGracePeriod(ctx.Request.Context(), req.Conversation.ID)
 
-		common.Success(ctx, nil)
+		common.SuccessEmpty(ctx)
 		if req.Content != "" && !req.Private {
-			go service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: req.Content})
+			service.Common.AsyncService.GoSafe(func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				service.User.HistoryService.Append(bgCtx, req.Conversation.ID, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: req.Content})
+			})
 		}
 		return
 	}
 
 	// 处理非"用户"消息(即req.Conversation.Meta.Sender.Type=="agent_bot"机器人消息)或私有消息
 	if req.MessageType != chatwoot.MessageTypeIncoming || req.Conversation.Meta.Sender.Type != chatwoot.SenderContact || req.Private {
-		common.Success(ctx, nil)
+		common.SuccessEmpty(ctx)
 		return
 	}
 
@@ -219,83 +225,70 @@ func (c *ChatApi) handleMessageCreated(ctx *gin.Context, req common.ChatRequest)
 		currentTeamID = &req.Conversation.Meta.Team.ID
 	}
 
-	go func() {
-		defer func() {
-			if p := recover(); p != nil {
-				global.Log.Errorf("[handleMessageCreated-Action] panic: %v", p)
-			}
-		}()
+	service.Common.AsyncService.GoSafe(func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		// 理论上发送卡片的操作由webwidget_triggered事件处理，但为了避免不可预见的遗漏，这里再做一次
-		service.Service.UserServiceGroup.ActionService.CheckAndSendProductCard(bgCtx, req.Conversation.ID, customAttrs)
-		// 每次收到消息时，都检查是否需要根据最新上下文重新分配团队
-		service.Service.UserServiceGroup.ActionService.AssignConversationByRules(bgCtx, req.Conversation.ID, customAttrs, currentTeamID)
-	}()
+		service.User.ActionService.CheckAndSendProductCard(bgCtx, req.Conversation.ID, customAttrs)
+		service.User.ActionService.AssignConversationByRules(bgCtx, req.Conversation.ID, customAttrs, currentTeamID)
+	})
 
 	// 收到用户消息时，如果当前处于人工模式宽限期内，刷新宽限期时间
-	service.Service.UserServiceGroup.ActionService.RefreshHumanModeGracePeriod(ctx.Request.Context(), req.Conversation.ID)
+	service.User.ActionService.RefreshHumanModeGracePeriod(ctx.Request.Context(), req.Conversation.ID)
 
 	// 调用验证器验证请求
-	if err := service.Service.UserServiceGroup.Validator.ValidatorChatRequest(&req); err != nil {
+	if err := service.User.Validator.ValidatorChatRequest(&req); err != nil {
 		common.Fail(ctx, err.Error())
 		return
 	}
 
 	// 如果消息包含附件（图片、音视频等），则直接转人工
 	if len(req.Attachments) > 0 {
-		_ = service.Service.UserServiceGroup.ActionService.TransferToHuman(ctx.Request.Context(), req.Conversation.ID, enum.TransferToHuman3, string(enum.ReplyMsgUnsupportedAttachment))
+		_ = service.User.ActionService.TransferToHuman(ctx.Request.Context(), req.Conversation.ID, enum.TransferToHuman3, string(enum.ReplyMsgUnsupportedAttachment))
 		common.Fail(ctx, string(enum.ReplyMsgUnsupportedAttachment))
 		return
 	}
 
 	// 提示词长度校验
-	if utf8.RuneCountInString(req.Content) > int(global.Config.Ai.MaxPromptLength) {
+	if utf8.RuneCountInString(req.Content) > int(global.Config().Ai.MaxPromptLength) {
 		global.Log.Warnf("用户 %d 提问内容过长，已转人工", req.Conversation.ID)
 		// 触发转人工
-		_ = service.Service.UserServiceGroup.ActionService.TransferToHuman(ctx.Request.Context(), req.Conversation.ID, enum.TransferToHuman3, string(enum.ReplyMsgPromptTooLong))
+		_ = service.User.ActionService.TransferToHuman(ctx.Request.Context(), req.Conversation.ID, enum.TransferToHuman3, string(enum.ReplyMsgPromptTooLong))
 		common.Fail(ctx, string(enum.ReplyMsgPromptTooLong))
 		return
 	}
 
 	// 回复消息已接收
-	common.Success(ctx, nil)
+	common.SuccessEmpty(ctx)
 
 	// 避免`req`在HTTP返回后可能被Gin回收。
 	reqCopy := req
 
-	go func() {
-		timeout := time.Duration(global.Config.Ai.AsyncJobTimeout) * time.Second
+	service.Common.AsyncService.GoSafe(func() {
+		timeout := time.Duration(global.Config().Ai.AsyncJobTimeout) * time.Second
 		asyncCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		// 注意: 不要在这里 defer cancel()，因为我们需要将 cancel 传递给全局 map 管理
-		// 但是，为了防止内存泄漏（如果 storeTask 失败或任务被立即覆盖），我们必须确保最终会调用 cancel
-		// 这里的逻辑改为：在 cleanupTask 中调用 cancel，或者在被替换时调用 oldCancel
 
 		// 注册任务，以便在会话解决时可以取消
 		// 存储任务并获取"我是唯一拥有者"的凭证 (MessageID)
 		c.storeTask(reqCopy.Conversation.ID, reqCopy.ID, cancel)
 
-		// 统一处理任务结束时的清理工作
 		defer func() {
-			// 在任务结束时（无论是正常结束、panic还是超时），尝试清理
 			// 只有当当前任务仍然是 map 中的 active 任务时（通过 ID 匹配），才执行清理操作（如关闭 typing）
 			// 如果 map 中已经存储了新的任务（ID不匹配），则说明当前任务是被中断或过期的，不应触碰全局状态
 			isOwner := c.cleanupTask(reqCopy.Conversation.ID, reqCopy.ID)
-
 			if isOwner {
-				// 只有拥有者才有资格关闭 Typing 状态
-				go service.Service.UserServiceGroup.ActionService.ToggleTyping(context.Background(), reqCopy.Conversation.ID, false)
-				global.Log.Debugf("会话 %d 的AI任务(MsgID: %d)正常结束，清理完成。", reqCopy.Conversation.ID, reqCopy.ID)
+				service.Common.AsyncService.GoSafe(func() {
+					bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					service.User.ActionService.ToggleTyping(bgCtx, reqCopy.Conversation.ID, false)
+				})
 			} else {
 				global.Log.Debugf("会话 %d 的AI任务(MsgID: %d)已被新任务取代或过期，静默退出，不关闭Typing。", reqCopy.Conversation.ID, reqCopy.ID)
 			}
-
-			// 确保上下文被取消，释放资源
 			cancel()
 		}()
 
 		c.processMessageAsync(asyncCtx, reqCopy)
-	}()
+	})
 }
 
 // handleConversationResolved 处理会话解决事件，取消正在进行的AI任务
@@ -322,21 +315,21 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 			global.Log.Errorf("[processMessageAsync] panic: %v", p)
 
 			// 即使 Context 已超时，我们也需要使用新的 Background Context 来发送转人工通知
-			c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLlmError))
+			c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLLMError))
 		}
 	}()
 
 	var isGracePeriodOverride bool // 标记是否处于宽限期处理模式
 
 	// 1. 快速路径优先：同步执行关键词匹配
-	cannedAnswer, isAction, err := service.Service.UserServiceGroup.ActionService.MatchCannedResponse(&req)
+	cannedAnswer, isAction, err := service.User.ActionService.MatchCannedResponse(&req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			global.Log.Debugf("会话 %d 任务在关键词匹配前被取消，静默退出。", req.Conversation.ID)
 			return
 		}
 		global.Log.Errorf("[processMessageAsync] 匹配关键字失败: %v", err)
-		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLlmError))
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLLMError))
 		return
 	}
 
@@ -348,8 +341,12 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 
 	// 匹配到快捷回复
 	if cannedAnswer != "" {
-		service.Service.UserServiceGroup.ActionService.SendMessage(ctx, req.Conversation.ID, cannedAnswer)
-		go service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, common.LlmMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: cannedAnswer})
+		service.User.ActionService.SendMessage(ctx, req.Conversation.ID, cannedAnswer)
+		service.Common.AsyncService.GoSafe(func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			service.User.HistoryService.Append(bgCtx, req.Conversation.ID, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: cannedAnswer})
+		})
 		return
 	}
 
@@ -383,7 +380,7 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 			}
 
 			// 如果两个宽限期标志都不存在，说明人工客服已长时间未参与，AI应该接管
-			if err := service.Service.UserServiceGroup.ActionService.SetConversationPending(ctx, req.Conversation.ID); err != nil {
+			if err := service.User.ActionService.SetConversationPending(ctx, req.Conversation.ID); err != nil {
 				global.Log.Errorf("尝试接管会话 %d 失败，无法将会话状态设置为 pending: %v", req.Conversation.ID, err)
 				return // 接管失败，终止流程
 			}
@@ -392,15 +389,15 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 	}
 
 	// --- 进入智能处理路径 ---
-	go func() {
+	service.Common.AsyncService.GoSafe(func() {
 		typingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		service.Service.UserServiceGroup.ActionService.ToggleTyping(typingCtx, req.Conversation.ID, true)
-	}()
+		service.User.ActionService.ToggleTyping(typingCtx, req.Conversation.ID, true)
+	})
 
 	// 2. 并发获取向量搜索结果和会话历史
 	var vectorResults []dao.SearchResult
-	var fullHistory []common.LlmMessage
+	var fullHistory []common.LLMMessage
 	var vectorErr error // 使用独立的错误变量，因为向量搜索失败不应中断整个流程
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -408,7 +405,7 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 	// 向量搜索
 	g.Go(func() error {
 		var searchErr error
-		vectorResults, searchErr = service.Service.UserServiceGroup.VectorService.Search(gCtx, req.Content)
+		vectorResults, searchErr = service.User.VectorService.Search(gCtx, req.Content)
 		if searchErr != nil && !errors.Is(searchErr, context.Canceled) {
 			global.Log.Warnf("[processMessageAsync] 向量数据库搜索失败: %v", searchErr)
 			vectorErr = searchErr
@@ -419,7 +416,7 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 	// 获取会话历史
 	g.Go(func() error {
 		var historyErr error
-		fullHistory, historyErr = service.Service.UserServiceGroup.HistoryService.GetOrFetch(gCtx, req.Account.ID, req.Conversation.ID, req.Content)
+		fullHistory, historyErr = service.User.HistoryService.GetOrFetch(gCtx, req.Account.ID, req.Conversation.ID, req.Content)
 		if historyErr != nil && !errors.Is(historyErr, context.Canceled) {
 			global.Log.Warnf("[processMessageAsync] 获取历史记录失败: %v", historyErr)
 		}
@@ -432,16 +429,26 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 			return
 		}
 		global.Log.Errorf("[processMessageAsync] 并发获取数据时发生意外错误: %v", err)
-		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLlmError))
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLLMError))
 		return
 	}
 
 	// 3. 高相似度直接回答
-	if len(vectorResults) > 0 && vectorResults[0].Similarity >= global.Config.Ai.VectorSimilarityThreshold {
+	if len(vectorResults) > 0 && vectorResults[0].Similarity >= global.Config().Ai.VectorSimilarityThreshold {
 		chosenVectorAnswer := vectorResults[0].Answer
 		global.Log.Debugf("[processMessageAsync] 向量搜索高相似度匹配，提前响应, 相似度: %.4f, 会话ID: %d", vectorResults[0].Similarity, req.Conversation.ID)
-		service.Service.UserServiceGroup.ActionService.SendMessage(ctx, req.Conversation.ID, chosenVectorAnswer)
-		go service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, common.LlmMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: chosenVectorAnswer})
+		service.User.ActionService.SendMessage(ctx, req.Conversation.ID, chosenVectorAnswer)
+		service.Common.AsyncService.GoSafe(func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			service.User.HistoryService.Append(bgCtx, req.Conversation.ID, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: chosenVectorAnswer})
+		})
+		return
+	}
+
+	if global.LLMService == nil {
+		// 未配置LLM服务且未命中预设词库，自动转接人工
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman5, string(enum.ReplyMsgTransferSuccess))
 		return
 	}
 
@@ -451,13 +458,13 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 	}
 
 	// 按轮数修剪，同时限制单轮最大Assistant消息数，防止Token溢出或上下文被Bot刷屏
-	if global.Config.Ai.ChatMaxHistoryRounds > 0 {
+	if global.Config().Ai.ChatMaxHistoryRounds > 0 {
 		// 从配置中获取单轮最大助手消息数，并提供默认值保护
-		maxAssistant := int(global.Config.Ai.MaxAssistantPerRound)
+		maxAssistant := int(global.Config().Ai.MaxAssistantPerRound)
 		if maxAssistant <= 0 {
 			maxAssistant = 5
 		}
-		fullHistory = c.trimHistory(fullHistory, int(global.Config.Ai.ChatMaxHistoryRounds), maxAssistant)
+		fullHistory = c.trimHistory(fullHistory, int(global.Config().Ai.ChatMaxHistoryRounds), maxAssistant)
 	}
 
 	global.Log.Debugln("会话历史=========", fullHistory)
@@ -471,7 +478,7 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 			return
 		}
 		global.Log.Errorf("[processMessageAsync] 分诊失败: %v, 会话ID: %d", err, req.Conversation.ID)
-		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLlmError))
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLLMError))
 		return
 	}
 	if processed {
@@ -488,7 +495,7 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 			return
 		}
 		global.Log.Errorf("[processMessageAsync] 复杂路径处理失败: %v", err)
-		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLlmError))
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman2, string(enum.ReplyMsgLLMError))
 		return
 	}
 
@@ -503,13 +510,13 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 
 	if llmResp.Reply == "" {
 		global.Log.Warnf("[processMessageAsync] LLM返回空回复，转人工, 会话ID: %d", req.Conversation.ID)
-		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman5, string(enum.ReplyMsgLlmError))
+		c.safeTransfer(ctx, req.Conversation.ID, enum.TransferToHuman5, string(enum.ReplyMsgLLMError))
 		return
 	}
 
 	// 7. 如果在宽限期内AI成功处理，则异步将会话状态安全地改回“机器人”
 	if isGracePeriodOverride {
-		go func() {
+		service.Common.AsyncService.GoSafe(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			// 再次检查宽限期标志，以防万一
@@ -522,31 +529,34 @@ func (c *ChatApi) processMessageAsync(ctx context.Context, req common.ChatReques
 				return
 			}
 			// 宽限期标志仍然存在，可以安全地改回bot状态
-			if err := service.Service.UserServiceGroup.ActionService.SetConversationPending(bgCtx, req.Conversation.ID); err != nil {
+			if err := service.User.ActionService.SetConversationPending(bgCtx, req.Conversation.ID); err != nil {
 				global.Log.Warnf("在宽限期内将会话 %d 状态改回机器人失败: %v", req.Conversation.ID, err)
 			} else {
 				global.Log.Debugf("在宽限期内AI成功响应，已将会话 %d 状态从open改回pending。", req.Conversation.ID)
 			}
-		}()
+		})
 	}
 
 	// 8. 发送消息并更新历史
 	sendCtx, sendCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer sendCancel()
-	service.Service.UserServiceGroup.ActionService.SendMessage(sendCtx, req.Conversation.ID, llmResp.Reply)
+	service.User.ActionService.SendMessage(sendCtx, req.Conversation.ID, llmResp.Reply)
 
-	go func() {
-		historyToAppend := make([]common.LlmMessage, 0, 2+len(intermediateMsgs))
+	service.Common.AsyncService.GoSafe(func() {
+		historyToAppend := make([]common.LLMMessage, 0, 2+len(intermediateMsgs))
 		// 先追加用户消息
-		historyToAppend = append(historyToAppend, common.LlmMessage{Role: openai.ChatMessageRoleUser, Content: req.Content})
+		historyToAppend = append(historyToAppend, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: req.Content})
 		// 追加中间的工具交互消息(Assistant Tool Call + Tool Results)
 		if len(intermediateMsgs) > 0 {
 			historyToAppend = append(historyToAppend, intermediateMsgs...)
 		}
 		// 最后追加Assistant的最终回复
-		historyToAppend = append(historyToAppend, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: llmResp.Reply})
-		service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, historyToAppend...)
-	}()
+		historyToAppend = append(historyToAppend, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: llmResp.Reply})
+
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		service.User.HistoryService.Append(bgCtx, req.Conversation.ID, historyToAppend...)
+	})
 }
 
 // safeTransfer 安全地执行转人工操作，自动处理上下文超时的情况
@@ -563,7 +573,7 @@ func (c *ChatApi) safeTransfer(ctx context.Context, conversationID uint, reason 
 	transferCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := service.Service.UserServiceGroup.ActionService.TransferToHuman(transferCtx, conversationID, reason, msg); err != nil {
+	if err := service.User.ActionService.TransferToHuman(transferCtx, conversationID, reason, msg); err != nil {
 		global.Log.Errorf("[safeTransfer] 转人工失败: %v", err)
 	}
 }
@@ -577,7 +587,7 @@ func (c *ChatApi) storeTask(conversationID, messageID uint, cancel context.Cance
 		oldTask.Cancel()
 		global.Log.Debugf("会话 %d 的旧AI任务(MsgID: %d)已被新任务(MsgID: %d)取代并取消。", conversationID, oldTask.MessageID, messageID)
 	}
-	global.ActiveLLMTasks.Data[conversationID] = global.TaskInfo{
+	global.ActiveLLMTasks.Data[conversationID] = common.TaskInfo{
 		Cancel:    cancel,
 		MessageID: messageID,
 	}
@@ -598,11 +608,11 @@ func (c *ChatApi) cleanupTask(conversationID, messageID uint) bool {
 }
 
 // runTriage 执行分诊与智能路由
-func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHistory []common.LlmMessage, vectorResults []dao.SearchResult) (processed bool, err error) {
+func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHistory []common.LLMMessage, vectorResults []dao.SearchResult) (processed bool, err error) {
 	// 准备分诊台所需的上下文信息，分诊台仅需极简上下文，单轮限制1条回复以节省Token
-	var triageHistory []common.LlmMessage
+	var triageHistory []common.LLMMessage
 	if len(fullHistory) > 0 {
-		triageHistoryLimit := int(global.Config.Ai.TriageMaxHistoryRounds)
+		triageHistoryLimit := int(global.Config().Ai.TriageMaxHistoryRounds)
 		triageHistory = c.trimHistory(fullHistory, triageHistoryLimit, 1)
 	}
 
@@ -611,7 +621,7 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 	var triageContextResults []dao.SearchResult
 
 	if len(vectorResults) > 0 {
-		limit := min(len(vectorResults), int(global.Config.Ai.TriageContextQuestions))
+		limit := min(len(vectorResults), int(global.Config().Ai.TriageContextQuestions))
 		triageContextResults = vectorResults[:limit]
 		// 仅遍历截取后的切片来提取问题文本
 		for _, res := range triageContextResults {
@@ -619,11 +629,11 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 		}
 	}
 
-	triageTimeout := time.Duration(global.Config.Ai.TriageTimeout) * time.Second
+	triageTimeout := time.Duration(global.Config().Ai.TriageTimeout) * time.Second
 	triageCtx, triageCancel := context.WithTimeout(ctx, triageTimeout)
 	defer triageCancel()
 
-	triageResult, err := service.Service.UserServiceGroup.LlmService.Triage(triageCtx, req.Content, triageHistory, retrievedQuestions, req.Conversation.Meta.Sender)
+	triageResult, err := service.User.LLMService.Triage(triageCtx, req.Content, triageHistory, retrievedQuestions, req.Conversation.Meta.Sender)
 	if err != nil {
 		return false, err
 	}
@@ -645,9 +655,9 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 	var transferReason enum.TransferToHuman
 	if enum.TriageIntent(triageResult.Intent) == enum.TriageIntentRequestHuman {
 		transferReason = enum.TransferToHuman1
-	} else if utils.InSlice(triggerTransferEmotions, enum.TriageEmotion(triageResult.Emotion)) > -1 {
+	} else if slices.Contains(triggerTransferEmotions, enum.TriageEmotion(triageResult.Emotion)) {
 		transferReason = enum.TransferToHuman4
-	} else if utils.InSlice(triggerTransferUrgencies, enum.TriageUrgency(triageResult.Urgency)) > -1 {
+	} else if slices.Contains(triggerTransferUrgencies, enum.TriageUrgency(triageResult.Urgency)) {
 		transferReason = enum.TransferToHuman6
 	}
 
@@ -661,8 +671,12 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 	// 2. 处理无关问题
 	if enum.TriageIntent(triageResult.Intent) == enum.TriageIntentOffTopic {
 		global.Log.Debugf("[Triage] 识别为无关问题，已礼貌拒绝, 会话ID: %d", req.Conversation.ID)
-		service.Service.UserServiceGroup.ActionService.SendMessage(ctx, req.Conversation.ID, string(enum.ReplyMsgOffTopic))
-		go service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, common.LlmMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: string(enum.ReplyMsgOffTopic)})
+		service.User.ActionService.SendMessage(ctx, req.Conversation.ID, string(enum.ReplyMsgOffTopic))
+		service.Common.AsyncService.GoSafe(func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			service.User.HistoryService.Append(bgCtx, req.Conversation.ID, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: string(enum.ReplyMsgOffTopic)})
+		})
 		return true, nil
 	}
 
@@ -674,8 +688,12 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 			chosenAnswer := triageContextResults[index].Answer
 			global.Log.Debugf("[Triage] 小模型语义匹配命中 (ID: %d), 意图: %s, 直接回复, 跳过大型LLM", triageResult.AnswerID, triageResult.Intent)
 
-			service.Service.UserServiceGroup.ActionService.SendMessage(ctx, req.Conversation.ID, chosenAnswer)
-			go service.Service.UserServiceGroup.HistoryService.Append(context.Background(), req.Conversation.ID, common.LlmMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LlmMessage{Role: openai.ChatMessageRoleAssistant, Content: chosenAnswer})
+			service.User.ActionService.SendMessage(ctx, req.Conversation.ID, chosenAnswer)
+			service.Common.AsyncService.GoSafe(func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				service.User.HistoryService.Append(bgCtx, req.Conversation.ID, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: req.Content}, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: chosenAnswer})
+			})
 
 			return true, nil
 		} else {
@@ -688,11 +706,11 @@ func (c *ChatApi) runTriage(ctx context.Context, req common.ChatRequest, fullHis
 
 // runComplexGeneration 执行复杂的RAG+LLM生成，并处理工具调用
 // 返回: LLM回复内容, 中间产生的消息历史(用于存入Redis), 错误
-func (c *ChatApi) runComplexGeneration(ctx context.Context, req common.ChatRequest, fullHistory []common.LlmMessage, vectorResults []dao.SearchResult) (*common.LlmComplexResponse, []common.LlmMessage, error) {
+func (c *ChatApi) runComplexGeneration(ctx context.Context, req common.ChatRequest, fullHistory []common.LLMMessage, vectorResults []dao.SearchResult) (*common.LLMComplexResponse, []common.LLMMessage, error) {
 	var llmReferenceDocs []dao.SearchResult
 	if len(vectorResults) > 0 {
 		for _, res := range vectorResults {
-			if res.Similarity >= global.Config.Ai.VectorSearchMinSimilarity {
+			if res.Similarity >= global.Config().Ai.VectorSearchMinSimilarity {
 				llmReferenceDocs = append(llmReferenceDocs, res)
 			}
 		}
@@ -700,7 +718,7 @@ func (c *ChatApi) runComplexGeneration(ctx context.Context, req common.ChatReque
 
 	global.Log.Debugln("=================开始进入大型LLM ReAct Loop")
 
-	llmResp, intermediateMsgs, err := service.Service.UserServiceGroup.LlmService.RunReActLoop(ctx, &req, llmReferenceDocs, fullHistory, req.Conversation.Meta.Sender)
+	llmResp, intermediateMsgs, err := service.User.LLMService.RunReActLoop(ctx, &req, llmReferenceDocs, fullHistory, req.Conversation.Meta.Sender)
 
 	return llmResp, intermediateMsgs, err
 }
@@ -708,15 +726,15 @@ func (c *ChatApi) runComplexGeneration(ctx context.Context, req common.ChatReque
 // trimHistory 根据轮数和每轮最大消息数修剪历史记录
 // maxRounds: 包含的最大用户消息数（即轮数）
 // maxAssistantPerRound: 每个用户消息后保留的最大Assistant消息数（防止单轮消息过多）
-func (c *ChatApi) trimHistory(history []common.LlmMessage, maxRounds int, _ int) []common.LlmMessage {
+func (c *ChatApi) trimHistory(history []common.LLMMessage, maxRounds int, _ int) []common.LLMMessage {
 	if len(history) == 0 {
 		return history
 	}
 	if maxRounds <= 0 {
-		return []common.LlmMessage{}
+		return []common.LLMMessage{}
 	}
 
-	result := make([]common.LlmMessage, 0, len(history))
+	result := make([]common.LLMMessage, 0, len(history))
 	rounds := 0
 
 	// 采用倒序遍历且不再对工具调用链中的 Assistant、Tool 强行计数裁剪

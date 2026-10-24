@@ -2,109 +2,159 @@ package dao
 
 import (
 	"fmt"
-	"sort"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/twbworld/agent/model/db"
 )
 
-type dbUtils struct{}
+// DAO 层内部维护的反射字段缓存
+var columnCache sync.Map
 
-func (u *dbUtils) getBatchInsertSql(d db.Dbfunc, data []map[string]any) (string, []any, error) {
-	if len(data) == 0 {
-		return "", nil, nil
+// getColumns 解析结构体的 db tag 字段, 避免 SELECT *
+func (g *DBGroup) getColumns[T db.DBfunc]() string {
+	typ := reflect.TypeFor[T]()
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
 	}
 
-	// 顺序
-	keys := make([]string, 0, len(data[0]))
-	for k := range data[0] {
-		keys = append(keys, k)
+	if val, ok := columnCache.Load(typ); ok {
+		return val.(string)
 	}
-	sort.Strings(keys)
 
-	// 构建字段
-	var fields strings.Builder
-	fields.WriteByte('(')
-	for i, k := range keys {
-		if i > 0 {
-			fields.WriteString(", ")
-		}
-		fields.WriteByte('`')
-		fields.WriteString(k)
-		fields.WriteByte('`')
-	}
-	fields.WriteByte(')')
-
-	valueStrings := make([]string, 0, len(data))
-	valueArgs := make([]any, 0, len(data)*len(keys))
-	tags := db.GetBaseFieldDbTags()
-	now := time.Now().Unix()
-
-	for _, row := range data {
-		if len(row) != len(keys) {
-			return "", nil, fmt.Errorf("批量插入失败：数据行的字段数量不一致")
-		}
-
-		if tags.CreatedAtDbTag != "" {
-			if _, exists := row[tags.CreatedAtDbTag]; !exists {
-				row[tags.CreatedAtDbTag] = now
+	var cols []string
+	for field := range typ.Fields() {
+		// 处理内嵌结构体（如 BaseField）
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			for subField := range field.Type.Fields() {
+				if tag := subField.Tag.Get("db"); tag != "" && tag != "-" {
+					cols = append(cols, "`"+tag+"`")
+				}
 			}
+			continue
 		}
-		if tags.UpdatedAtDbTag != "" {
-			if _, exists := row[tags.UpdatedAtDbTag]; !exists {
-				row[tags.UpdatedAtDbTag] = now
-			}
-		}
-
-		// 构建 VALUES 子句中的单行占位符, e.g., "(?, ?, ?)"
-		valueStrings = append(valueStrings, "(?"+strings.Repeat(", ?", len(keys)-1)+")")
-
-		// 按照排序后的字段顺序，添加参数到 valueArgs
-		for _, k := range keys {
-			val, ok := row[k]
-			if !ok {
-				return "", nil, fmt.Errorf("批量插入失败：数据行缺少字段 '%s'", k)
-			}
-			valueArgs = append(valueArgs, val)
+		if tag := field.Tag.Get("db"); tag != "" && tag != "-" {
+			cols = append(cols, "`"+tag+"`")
 		}
 	}
 
-	var sql strings.Builder
-	sql.WriteString("INSERT INTO `")
-	sql.WriteString(d.TableName())
-	sql.WriteString("` ")
-	sql.WriteString(fields.String())
-	sql.WriteString(" VALUES ")
-	sql.WriteString(strings.Join(valueStrings, ", "))
-
-	return sql.String(), valueArgs, nil
+	colStr := strings.Join(cols, ", ")
+	columnCache.Store(typ, colStr)
+	return colStr
 }
 
-func (u *dbUtils) getUpdateSql(d db.Dbfunc, id uint, data map[string]any) (string, []any) {
+func (g *DBGroup) GetByCol[T db.DBfunc](dest *T, col string, val any, tx ...*sqlx.Tx) error {
+	var t T
+	query := fmt.Sprintf("SELECT %s FROM `%s` WHERE `%s`=? LIMIT 1", g.getColumns[T](), t.TableName(), col)
+	if len(tx) > 0 && tx[0] != nil {
+		return tx[0].Get(dest, query, val)
+	}
+	return DB.Get(dest, query, val)
+}
+
+// SelectWhere 通用条件批量查询
+func (g *DBGroup) SelectWhere[T db.DBfunc](dest *[]T, where string, args []any, tx ...*sqlx.Tx) error {
+	var t T
+	query := fmt.Sprintf("SELECT %s FROM `%s` WHERE %s", g.getColumns[T](), t.TableName(), where)
+	if len(tx) > 0 && tx[0] != nil {
+		return tx[0].Select(dest, query, args...)
+	}
+	return DB.Select(dest, query, args...)
+}
+
+func (g *DBGroup) Insert[T db.DBfunc](data map[string]any, tx *sqlx.Tx) error {
 	if len(data) < 1 {
-		return ``, []any{}
+		return nil
+	}
+
+	// 应用代码层统一注入创建与更新时间
+	tags := db.GetBaseFieldDBTags()
+	now := time.Now().Unix()
+	if _, ok := data[tags.CreatedAtDBTag]; !ok && tags.CreatedAtDBTag != "" {
+		data[tags.CreatedAtDBTag] = now
+	}
+	if _, ok := data[tags.UpdatedAtDBTag]; !ok && tags.UpdatedAtDBTag != "" {
+		data[tags.UpdatedAtDBTag] = now
 	}
 
 	var (
+		t      T
 		fields strings.Builder
-		sql    strings.Builder
-		args   []any = make([]any, 0, len(data))
+		values strings.Builder
+		args   = make([]any, 0, len(data))
 	)
 
 	for k, v := range data {
-		fields.WriteString(" `")
+		fields.WriteString("`")
 		fields.WriteString(k)
-		fields.WriteString("` = ?,")
+		fields.WriteString("`,")
+		values.WriteString("?,")
 		args = append(args, v)
 	}
 
-	sql.WriteString("UPDATE `")
-	sql.WriteString(d.TableName())
-	sql.WriteString("` SET")
-	sql.WriteString(strings.TrimRight(fields.String(), ","))
-	sql.WriteString(" WHERE `id` = ?")
+	query := fmt.Sprintf("INSERT INTO `%s`(%s) VALUES(%s)",
+		t.TableName(),
+		strings.TrimRight(fields.String(), ","),
+		strings.TrimRight(values.String(), ","),
+	)
+
+	_, err := tx.Exec(query, args...)
+	return err
+}
+
+func (g *DBGroup) UpdateById[T db.DBfunc](id uint, data map[string]any, tx *sqlx.Tx) error {
+	if len(data) < 1 {
+		return nil
+	}
+
+	tags := db.GetBaseFieldDBTags()
+	if _, ok := data[tags.UpdatedAtDBTag]; !ok && tags.UpdatedAtDBTag != "" {
+		data[tags.UpdatedAtDBTag] = time.Now().Unix()
+	}
+
+	var (
+		t      T
+		fields strings.Builder
+		args   = make([]any, 0, len(data)+1)
+	)
+
+	for k, v := range data {
+		fmt.Fprintf(&fields, "`%s` = ?,", k)
+		args = append(args, v)
+	}
+
 	args = append(args, id)
 
-	return sql.String(), args
+	query := fmt.Sprintf("UPDATE `%s` SET %s WHERE `id` = ?",
+		t.TableName(),
+		strings.TrimRight(fields.String(), ","),
+	)
+
+	_, err := tx.Exec(query, args...)
+	return err
+}
+
+// DeleteById 泛型按主键删除
+func (g *DBGroup) DeleteById[T db.DBfunc](id uint, tx *sqlx.Tx) error {
+	var t T
+	query := fmt.Sprintf("DELETE FROM `%s` WHERE `id`=?", t.TableName())
+	_, err := tx.Exec(query, id)
+	return err
+}
+
+// LockById 泛型行级悲观锁排他锁 (FOR UPDATE)
+// 业务逻辑极度复杂下使用
+// 大多业务下: 直接使用UpdateById即可,不需要加锁
+// 当需要直接修改字段为某个字而不是增加或减少数量时: 利用"version"
+func (g *DBGroup) LockById[T db.DBfunc](id uint, tx *sqlx.Tx) error {
+	if !CanLock {
+		return nil
+	}
+	var t T
+	query := fmt.Sprintf("SELECT `id` FROM `%s` WHERE `id`=? FOR UPDATE", t.TableName())
+	_, err := tx.Exec(query, id)
+	return err
 }

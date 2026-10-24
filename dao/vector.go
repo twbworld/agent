@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	chroma "github.com/amikos-tech/chroma-go/pkg/api/v2"
 	"github.com/amikos-tech/chroma-go/pkg/embeddings"
@@ -32,20 +31,20 @@ type SearchResult struct {
 	SourceID   int64
 }
 
-type VectorDb struct {
+type VectorDB struct {
 	CollectionName string
 }
 
 // BatchUpsert 将文档批量插入或更新到向量数据库
-func (d *VectorDb) BatchUpsert(ctx context.Context, documents []vector.Document) (int, error) {
-	if global.VectorDb == nil {
+func (d *VectorDB) BatchUpsert(ctx context.Context, documents []vector.Document) (int, error) {
+	if global.VectorDB == nil {
 		return 0, fmt.Errorf("向量数据库客户端未初始化")
 	}
 	if len(documents) == 0 {
 		return 0, nil
 	}
 
-	err := global.VectorDb.Upsert(ctx, d.CollectionName, documents)
+	err := global.VectorDB.Upsert(ctx, d.CollectionName, documents)
 	if err != nil {
 		return 0, fmt.Errorf("批量更新/插入文档到向量数据库失败: %w", err)
 	}
@@ -54,12 +53,12 @@ func (d *VectorDb) BatchUpsert(ctx context.Context, documents []vector.Document)
 }
 
 // 清理已被删除的旧关键字
-func (d *VectorDb) PruneStale(ctx context.Context, activeIDs []string) (int, error) {
-	if global.VectorDb == nil {
+func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, error) {
+	if global.VectorDB == nil {
 		return 0, fmt.Errorf("向量数据库客户端未初始化")
 	}
 
-	col, err := global.VectorDb.GetOrCreateCollection(ctx, d.CollectionName)
+	col, err := global.VectorDB.GetOrCreateCollection(ctx, d.CollectionName)
 	if err != nil {
 		return 0, fmt.Errorf("获取向量集合 '%s' 失败: %w", d.CollectionName, err)
 	}
@@ -103,31 +102,13 @@ func (d *VectorDb) PruneStale(ctx context.Context, activeIDs []string) (int, err
 }
 
 // Search 根据查询文本从向量数据库中获取最相似的内容
-func (d *VectorDb) Search(ctx context.Context, query string, topK int) ([]SearchResult, error) {
-	if global.VectorDb == nil {
+func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK int) ([]SearchResult, error) {
+	if global.VectorDB == nil {
 		return nil, fmt.Errorf("向量数据库客户端未初始化")
 	}
-	if global.EmbeddingService == nil {
-		return nil, fmt.Errorf("向量化服务未初始化")
-	}
 
-	// 1. 为查询文本创建向量
-	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config.LlmEmbedding.Timeout)*time.Second)
-	defer cancel()
-	queryEmbeddings, err := global.EmbeddingService.CreateEmbeddings(embedCtx, []string{query})
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
-	}
-	if len(queryEmbeddings) == 0 {
-		return nil, fmt.Errorf("未能为查询文本生成向量")
-	}
-	queryEmbedding := embeddings.NewEmbeddingFromFloat32(queryEmbeddings[0])
-
-	// 2. 获取集合
-	col, err := global.VectorDb.GetOrCreateCollection(ctx, d.CollectionName)
+	// 1. 获取集合
+	col, err := global.VectorDB.GetOrCreateCollection(ctx, d.CollectionName)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -139,12 +120,12 @@ func (d *VectorDb) Search(ctx context.Context, query string, topK int) ([]Search
 		topK = 1
 	}
 
-	// 3. 执行向量查询
+	// 2. 执行向量查询
 	qr, err := col.Query(
 		ctx,
-		chroma.WithQueryEmbeddings(queryEmbedding),
+		chroma.WithQueryEmbeddings(embeddings.NewEmbeddingFromFloat32(queryEmbedding)),
 		chroma.WithNResults(topK),
-		chroma.WithIncludeQuery(chroma.IncludeMetadatas, chroma.IncludeDistances),
+		chroma.WithInclude(chroma.IncludeMetadatas, chroma.IncludeDistances),
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -153,7 +134,7 @@ func (d *VectorDb) Search(ctx context.Context, query string, topK int) ([]Search
 		return nil, fmt.Errorf("在向量数据库中查询失败: %w", err)
 	}
 
-	// 4. 解析并返回结果
+	// 3. 解析并返回结果
 	if qr.CountGroups() == 0 {
 		return nil, sql.ErrNoRows
 	}
@@ -219,9 +200,9 @@ func (d *VectorDb) Search(ctx context.Context, query string, topK int) ([]Search
 	return results, nil
 }
 
-func (d *VectorDb) DeleteByIDs(ctx context.Context, ids []string) (int, error) {
-	if global.VectorDb == nil {
+func (d *VectorDB) DeleteByIDs(ctx context.Context, ids []string) (int, error) {
+	if global.VectorDB == nil {
 		return 0, fmt.Errorf("向量数据库客户端未初始化")
 	}
-	return global.VectorDb.DeleteByIDs(ctx, d.CollectionName, ids)
+	return global.VectorDB.DeleteByIDs(ctx, d.CollectionName, ids)
 }

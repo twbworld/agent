@@ -2,14 +2,13 @@ package initialize
 
 import (
 	"context"
-	"github.com/twbworld/agent/task"
-	"io"
 	"net/http"
-	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
 	"time"
+
+	"github.com/twbworld/agent/task"
 
 	"github.com/gin-gonic/gin"
 	"github.com/twbworld/agent/global"
@@ -24,12 +23,18 @@ import (
 var server *http.Server
 
 // Start 负责初始化并启动所有服务
-func Start(initializer *Initializer, taskManager *task.Manager, startTime time.Time) {
-	initializer.StartSystem(taskManager)
+func Start(initCtx context.Context, initializer *Initializer, taskManager *task.Manager, startTime time.Time) {
+	// 启动 定时器和数据加载 等系统级服务
+	if err := initializer.timerStart(taskManager); err != nil {
+		global.Log.Fatalf("启动定时器失败: %v", err)
+	}
+	initializer.loadData(initCtx, taskManager)
 
-	service.Service.CommonServiceGroup = common.NewServiceGroup()
-	service.Service.UserServiceGroup = user.NewServiceGroup(taskManager)
-	service.Service.AdminServiceGroup = admin.NewServiceGroup(taskManager)
+	service.Common = common.NewServiceGroup()
+	service.User = user.NewServiceGroup()
+	service.Admin = admin.NewServiceGroup(taskManager, service.Common.AsyncService, global.Notifier)
+
+	initializer.InitGinLog()
 
 	initGinServer()
 
@@ -40,45 +45,32 @@ func Start(initializer *Initializer, taskManager *task.Manager, startTime time.T
 	waitForShutdown()
 }
 
-// 日志初始化
-func (i *Initializer) InitLogger() {
-	ginfile, err := i.setupLogFile(global.Config.GinLogPath)
-	if err != nil {
-		// 在此处使用 Fatalf 是合适的，因为如果Gin日志无法初始化，服务继续运行可能会隐藏问题。
-		global.Log.Fatalf("初始化Gin日志失败: %v", err)
-	}
-
-	if global.Config.Debug {
-		// 调试模式下，日志同时输出到文件和标准输出
-		gin.DefaultWriter = io.MultiWriter(os.Stdout, ginfile)
-	} else {
-		// 发布模式下，日志只输出到文件
-		gin.DefaultWriter = ginfile
-	}
-
-	// 错误日志总是输出到文件和标准错误，便于问题排查
-	gin.DefaultErrorWriter = io.MultiWriter(os.Stderr, ginfile)
-	gin.DisableConsoleColor() //将日志写入文件时不需要控制台颜色
-}
-
 func initGinServer() {
 	mode := gin.ReleaseMode
-	if global.Config.Debug {
+	if global.Config().Debug {
 		mode = gin.DebugMode
 	}
 	gin.SetMode(mode)
 
 	ginServer := gin.New()
-	// 使用 gin.Logger() 和 gin.Recovery() 中间件来替代 gin.Default()
-	ginServer.Use(gin.Logger(), gin.Recovery())
+	// 非Debug模式下,不记录常规的请求日志
+	if global.Config().Debug {
+		ginServer.Use(gin.Logger())
+	}
+	ginServer.Use(gin.Recovery())
 
 	router.Start(ginServer)
 
 	ginServer.ForwardedByClientIP = true
 
+	csrf := http.NewCrossOriginProtection()
+	if global.Config().Domain != "" {
+		csrf.AddTrustedOrigin(global.Config().Domain)
+	}
+
 	server = &http.Server{
-		Addr:    global.Config.GinAddr,
-		Handler: ginServer,
+		Addr:    global.Config().GinAddr,
+		Handler: csrf.Handler(ginServer),
 	}
 }
 
@@ -94,7 +86,13 @@ func logStartupInfo(startTime time.Time) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
-	global.Log.Infof("服务已启动, 版本: %s, 耗时: %v, Go: %s, 端口: %s, 模式: %s, PID: %d, 内存: %gMiB", global.Version, time.Since(startTime), runtime.Version(), global.Config.GinAddr, gin.Mode(), syscall.Getpid(), utils.NumberFormat(float32(m.Alloc)/1024/1024))
+	global.Log.Infof("已启动, 耗时: %v, 版本: %s, Go: %s, 端口: %s, 模式: %s, PID: %d, 内存: %gMiB", time.Since(startTime), global.Version, runtime.Version(), global.Config().GinAddr, gin.Mode(), syscall.Getpid(), utils.NumberFormat(float32(m.Alloc)/1024/1024))
+
+	service.Common.AsyncService.GoSafe(func() {
+		if err := global.Notifier.Send("已启动"); err != nil {
+			global.Log.Warnf("发送TG通知失败: %v", err)
+		}
+	})
 }
 
 // 阻塞并等待关闭信号(ctrl+C)
@@ -106,7 +104,7 @@ func waitForShutdown() {
 
 	//来到这 证明有关闭指令,将进行平滑优雅关闭服务
 
-	global.Log.Infof("程序关闭中..., port: %s, pid: %d", global.Config.GinAddr, syscall.Getpid())
+	global.Log.Infof("程序关闭中..., port: %s, pid: %d", global.Config().GinAddr, syscall.Getpid())
 
 	shutdownServer()
 }
@@ -114,12 +112,17 @@ func waitForShutdown() {
 // 平滑关闭服务器
 func shutdownServer() {
 	//给程序最多5秒处理余下请求
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	//关闭监听端口
-	if err := server.Shutdown(timeoutCtx); err != nil {
+	if err := server.Shutdown(ctx); err != nil {
 		global.Log.Panicln("服务关闭出错[oijojiud]", err)
 	}
-	global.Log.Infoln("服务退出成功")
+	global.Log.Infoln("退出成功")
+	service.Common.AsyncService.GoSafe(func() {
+		if err := global.Notifier.Send("退出成功"); err != nil {
+			global.Log.Warnf("发送TG通知失败: %v", err)
+		}
+	})
 }

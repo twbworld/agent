@@ -1,3 +1,10 @@
+global/global.go下CannedResponsesMap/TaskInfo/ActiveTasksMap
+model/common/llm.go下GetUserParams
+重新分析context.Context
+处理启动时信息过多
+test文件
+格式化/升级go
+
 # Chatwoot AI Agent
 
 [![CI](https://github.com/twbworld/agent/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/twbworld/agent/actions/workflows/ci.yaml)
@@ -22,11 +29,19 @@
 
 为了打造更加稳定、可扩展的 AI 架构，项目未来的核心演进计划如下：
 
-- [ ] **控制流重构为状态机**：将 `controller/user/chat.go` 中复杂的面条式控制流重构为严格的**状态机（State Machine / 状态图）**，使多轮会话和状态流转（等待输入、工具执行中、转人工等）具高度可预测性。
-- [ ] **接入 `cloudwego/eino`**：全面嵌入字节跳动开源的 Golang AI 应用框架 [`cloudwego/eino`](https://github.com/cloudwego/eino)。利用 Eino 的 Graph 编排能力取代手写的 ReAct 循环，实现更规范的 Agent 协同与可观测性。
-- [ ] **架构解耦**：重构 Controller 层，剥离过度集中的业务逻辑，进一步解耦路由分发与底层服务。
-- [ ] **适配 MCP 2.0**：紧跟开源生态标准，升级并适配 MCP 2.0 协议特性。
-- [ ] **工业级向量数据库升级**：逐步使用 **Qdrant** 或 **Milvus** 替换当前的 ChromaDB 方案，应对海量企业知识库的检索需求。
+- [ ] **拆掉 Chatwoot 硬编码（干掉 chat.go 里的面条代码）**
+      把 `controller/user/chat.go` 彻底重构。输入输出全走一套标准的 `Channel` 接口，Chatwoot 只是其中一个下游适配器，后面想接飞书、企微或者网页端直接 plug-in 进来就行，Controller 层只留纯粹的路由分发。
+
+- [ ] **上 `cloudwego/eino`：Graph 编排 + 干掉手写 ReAct**
+      去掉 `for` 循环调 Tool 了，直接全量切字节开源的 Eino：
+    - 用 Eino 的 `StateGraph` 把“查缓存 -> 向量检索 -> 小模型分诊 -> ReAct 兜底”串成标准的工作流图。
+    - 用 Eino 自带的 `ChatModelAgent` 和 `Interrupt` 搞定人工接管和断点恢复，别再自己用 Context 和 Goroutine 各种硬 cancel 擦屁股了。
+
+- [ ] **跟进 MCP 2.0 新特性**
+      把 `internal/mcp` 升级下，适配最新的无状态 (Stateless HTTP) 规范，省得每次调工具还得搞一次握手建立 session，顺手把长耗时任务 (Tasks) 的异步回调也支持了。
+
+- [ ] **干掉 ChromaDB，切 Qdrant / Milvus**
+      Chroma 的 Go SDK 谁用谁知道（为了绕过 onnxruntime 搞了一堆 NoOp hack）。直接切纯 Go/gRPC 支持更好的 Qdrant 或 Milvus，彻底拔掉 CGO 隐患，还能把标量过滤和并发检索性能提上去。
 
 ## 📂 项目结构
 
@@ -47,19 +62,24 @@
 ## 🚀 快速开始
 
 ### 1. 环境准备
+
 - Go 1.27+
 - Redis (用于分布式锁、历史记忆、宽限期控制等)
 - ChromaDB (向量检索)
 - Chatwoot 平台实例
 
 ### 2. 配置文件
+
 复制并修改配置模板：
+
 ```bash
 cp config.example.yaml config.yaml
 ```
+
 根据您的环境填写 `config.yaml` 中的 Chatwoot API Token、大模型密钥、MCP 服务地址以及 Redis/数据库连接信息。
 
 ### 3. 启动服务
+
 ```bash
 # 源码启动
 go run main.go
@@ -77,4 +97,5 @@ docker run -d \
 ```
 
 ### 4. Chatwoot Webhook 配置
+
 在 Chatwoot 设置中新增 Webhook，将事件回调地址指向本服务的对外接口（例如：`http://您的域名/api/user/chat`），勾选所需的事件订阅（如 `message_created`, `webwidget_triggered`）。

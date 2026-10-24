@@ -3,13 +3,15 @@ package db
 import (
 	"reflect"
 	"sync"
+	"time"
 
-	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/utils"
 )
 
-// 所有数据库结构体 都需实现的接口
-type Dbfunc interface {
+var Tz = time.Local
+
+// 所有表都需实现的抽象接口
+type DBfunc interface {
 	TableName() string
 }
 
@@ -21,35 +23,27 @@ type BaseField struct {
 }
 
 func (b *BaseField) CreatedAtFormat() string {
-	return utils.TimeFormat(b.CreatedAt, global.Tz)
+	return utils.TimeFormat(b.CreatedAt, Tz)
 }
 
 func (b *BaseField) UpdateAtFormat() string {
-	return utils.TimeFormat(b.UpdatedAt, global.Tz)
+	return utils.TimeFormat(b.UpdatedAt, Tz)
 }
 
-var (
-	once sync.Once
+type dbTag struct {
+	CreatedAtDBTag string
+	UpdatedAtDBTag string
+}
 
-	baseFieldInfo struct {
-		CreatedAtDbTag string
-		UpdatedAtDbTag string
+var GetBaseFieldDBTags = sync.OnceValue(func() dbTag {
+	var info dbTag
+	t := reflect.TypeFor[BaseField]()
+
+	if field, found := t.FieldByName("CreatedAt"); found {
+		info.CreatedAtDBTag = field.Tag.Get("db")
 	}
-)
-
-func GetBaseFieldDbTags() struct {
-	CreatedAtDbTag string
-	UpdatedAtDbTag string
-} {
-	once.Do(func() {
-		t := reflect.TypeFor[BaseField]()
-
-		if field, found := t.FieldByName("CreatedAt"); found {
-			baseFieldInfo.CreatedAtDbTag = field.Tag.Get("db")
-		}
-		if field, found := t.FieldByName("UpdatedAt"); found {
-			baseFieldInfo.UpdatedAtDbTag = field.Tag.Get("db")
-		}
-	})
-	return baseFieldInfo
-}
+	if field, found := t.FieldByName("UpdatedAt"); found {
+		info.UpdatedAtDBTag = field.Tag.Get("db")
+	}
+	return info
+})

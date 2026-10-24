@@ -17,6 +17,10 @@ type Service interface {
 }
 
 func NewClient(openAIClient *openai.Client, modelName string) Service {
+	if openAIClient == nil || modelName == "" {
+		return &client{}
+	}
+
 	return &client{
 		openAIClient: openAIClient,
 		modelName:    modelName,
@@ -24,6 +28,10 @@ func NewClient(openAIClient *openai.Client, modelName string) Service {
 }
 
 func (c *client) CreateEmbeddings(ctx context.Context, texts []string) ([][]float32, error) {
+	if c.openAIClient == nil {
+		return nil, nil // 向量化服务未启用，静默返回
+	}
+
 	if len(texts) == 0 {
 		return nil, nil
 	}

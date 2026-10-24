@@ -1,8 +1,13 @@
 package task
 
-type Manager struct{}
+import "github.com/twbworld/agent/utils"
 
-// 任务管理器
+type Manager struct {
+	keywordReloadDebouncer *utils.Debouncer
+}
+
 func NewManager() *Manager {
-	return &Manager{}
+	return &Manager{
+		keywordReloadDebouncer: utils.NewDebouncer(),
+	}
 }

@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=1 GOOS=linux GOARCH=$TARGETARCH \
     go build -trimpath -tags 'netgo osusergo' \
-    -ldflags "-s -w -extldflags '-static' -X 'github.com/twbworld/proxy/global.Version=${VERSION}'" \
+    -ldflags "-s -w -extldflags '-static' -X 'github.com/twbworld/agent/global.Version=${VERSION}'" \
     -o server .
 
 ## 打包镜像阶段
@@ -36,8 +36,10 @@ RUN apk add --no-cache tzdata ca-certificates && \
     update-ca-certificates
 
 COPY --from=builder /app/server ./server
-COPY --from=builder /app/config.example.yaml ./config.yaml
+COPY --from=builder /app/config.example.yaml ./config.example.yaml
 COPY --from=builder /app/static/ ./static/
 
+VOLUME ["/data"]
+
 # EXPOSE 80
-ENTRYPOINT ["./server"]
+ENTRYPOINT ["./server", "-d", "/data"]

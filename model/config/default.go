@@ -8,21 +8,21 @@ type Config struct {
 	GinAddr          string         `mapstructure:"gin_addr" json:"gin_addr" yaml:"gin_addr"`
 	Domain           string         `mapstructure:"domain" json:"domain" yaml:"domain"`
 	StaticDir        string         `mapstructure:"static_dir" json:"static_dir" yaml:"static_dir"`
-	GinLogPath       string         `mapstructure:"gin_log_path" json:"gin_log_path" yaml:"gin_log_path"`
-	RunLogPath       string         `mapstructure:"run_log_path" json:"run_log_path" yaml:"run_log_path"`
+	LogDir           string         `mapstructure:"log_dir" json:"log_dir" yaml:"log_dir"`
 	LogRetentionDays uint           `mapstructure:"log_retention_days" json:"log_retention_days" yaml:"log_retention_days"`
 	Tz               string         `mapstructure:"tz" json:"tz" yaml:"tz"`
 	Cors             []string       `mapstructure:"cors" json:"cors" yaml:"cors"`
 	Auth             Auth           `mapstructure:"auth" json:"auth" yaml:"auth"`
-	Database         Database       `mapstructure:"database" json:"database" yaml:"database"`
+	Telegram         Telegram       `mapstructure:"telegram" json:"telegram" yaml:"telegram"`
 	Redis            Redis          `mapstructure:"redis" json:"redis" yaml:"redis"`
-	Chatwoot         Chatwoot       `mapstructure:"chatwoot" json:"chatwoot" yaml:"chatwoot"`
-	Llm              []Llm          `mapstructure:"llm" json:"llm" yaml:"llm"`
-	LlmEmbedding     LlmEmbedding   `mapstructure:"llm_embedding" json:"llm_embedding" yaml:"llm_embedding"`
-	VectorDb         VectorDb       `mapstructure:"vector_db" json:"vector_db" yaml:"vector_db"`
+	Database         Database       `mapstructure:"database" json:"database" yaml:"database"`
+	VectorDB         VectorDB       `mapstructure:"vector_db" json:"vector_db" yaml:"vector_db"`
+	LLM              []LLM          `mapstructure:"llm" json:"llm" yaml:"llm"`
+	LLMEmbedding     LLMEmbedding   `mapstructure:"llm_embedding" json:"llm_embedding" yaml:"llm_embedding"`
+	MCPServers       map[string]MCP `mapstructure:"mcp_servers" json:"mcp_servers" yaml:"mcp_servers"`
 	Ai               Ai             `mapstructure:"ai" json:"ai" yaml:"ai"`
-	McpServers       map[string]Mcp `mapstructure:"mcp_servers" json:"mcp_servers" yaml:"mcp_servers"`
-	Oss              Oss            `mapstructure:"oss" json:"oss" yaml:"oss"`
+	Chatwoot         Chatwoot       `mapstructure:"chatwoot" json:"chatwoot" yaml:"chatwoot"`
+	Storage              Storage            `mapstructure:"storage" json:"storage" yaml:"storage"`
 }
 
 // DeepCopy 使用JSON序列化和反序列化实现Config对象的深度拷贝

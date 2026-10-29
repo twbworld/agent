@@ -25,7 +25,7 @@ func (u *UsersDB) UpdateUsers(user *db.Users, tx *sqlx.Tx) (err error) {
 	// App.LockById[db.Users](user.Id, tx)
 
 	return App.UpdateById[db.Users](user.Id, map[string]any{
-		"username": user.Username,
+		"username":   user.Username,
 		"updated_at": time.Now().Unix(),
 	}, tx)
 }

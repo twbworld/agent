@@ -3,70 +3,74 @@ package middleware
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/model/common"
+	"github.com/twbworld/agent/service"
 )
 
-// telegram鉴权
-func ValidatorTGBot(ctx *gin.Context) {
-	token := ctx.Param("token")
-	// Debug 模式下允许任意非空测试 Token
-	if (global.Config().Debug && token != "") || (global.Config().Telegram.Token != "" && global.Config().Telegram.Token == token) {
-		//业务前执行
-		ctx.Next()
-		//业务后执行
-		return
-	}
-
-	common.FailAuth(ctx, "认证失败: 无效的令牌")
-	ctx.Abort()
-}
-
-// ValidatorAdminApi 简单的令牌鉴权中间件(API通用)
-func ValidatorAdminApi(c *gin.Context) {
-	if !validate(c) {
-		common.FailAuth(c, "认证失败: 无效的令牌")
-		c.Abort()
-		return
-	}
-	c.Next()
-}
-
-// ValidatorPage 页面鉴权中间件(HTML专用)
-func ValidatorPage(c *gin.Context) {
-	if !validate(c) {
+// 静态文件鉴权
+func ValidatorStatic(c *gin.Context) {
+	if strings.HasSuffix(c.Request.URL.Path, ".html") {
 		c.HTML(http.StatusUnauthorized, "40x.html", gin.H{"status": "401"})
-		c.Abort()
-		return
 	}
-	c.Next()
 }
 
-// validate 统一验证逻辑
-func validate(c *gin.Context) bool {
-	token := c.GetHeader("Authorization")
-	if token == "" {
-		token = c.Query("token")
-	}
+// ValidatorTGBot Telegram Webhook鉴权
+func ValidatorTGBot(c *gin.Context) {
+	paramAuth(c, "token", global.Config().Telegram.Token)
+}
 
+// ValidatorChatwoot Chatwoot Webhook鉴权
+func ValidatorChatwoot(c *gin.Context) {
+	paramAuth(c, "token", global.Config().Chatwoot.WebhookToken)
+}
+
+// ValidatorKeyword Keyword页鉴权
+func ValidatorKeyword(c *gin.Context) {
+	tokenAuth(c, global.Config().Auth.KeywordToken)
+}
+
+// ValidatorDashboard Dashboard页鉴权
+func ValidatorDashboard(c *gin.Context) {
+	tokenAuth(c, global.Config().Auth.DashboardToken)
+}
+
+// paramAuth 统一处理基于 URL Path 参数的鉴权
+func paramAuth(c *gin.Context, paramKey, expected string) {
+	token := c.Param(paramKey)
+	if expected != "" && token == expected {
+		c.Next()
+		return
+	}
+	abortUnauthorized(c, true)
+}
+
+// tokenAuth 统一处理基于 Query/Header 的令牌鉴权 (自动适配 API 与 HTML 响应)
+func tokenAuth(c *gin.Context, expected string) {
+	var isApi bool
+	token := c.Query("token")
+	if token == "" {
+		isApi, token = true, c.GetHeader("Authorization")
+	}
 	token = strings.TrimPrefix(token, "Bearer ")
 	token = strings.TrimSpace(token)
-
-	if token == "" {
-		return false
+	if token == "" || expected == "" || token != expected {
+		abortUnauthorized(c, isApi)
+		return
 	}
+	c.Next()
+}
 
-	// 验证 Chatwoot Dashboard Token
-	if global.Config().Auth.Dashboard != "" && token == global.Config().Auth.Dashboard {
-		return true
+// abortUnauthorized 统一中断并返回未授权响应
+func abortUnauthorized(c *gin.Context, isApi bool) {
+	service.Common.AlertService.SendAlert(c, "auth_fail_"+c.ClientIP(), "⚠️ 越权拦截: IP "+c.ClientIP()+" 尝试非法访问 "+c.Request.URL.Path, 5*time.Minute)
+	if isApi {
+		common.FailAuth(c, "认证失败: 无效的令牌")
+	} else {
+		c.HTML(http.StatusUnauthorized, "40x.html", gin.H{"status": "401"})
 	}
-
-	// 验证 Mall Admin Token
-	if global.Config().Auth.Keyword != "" && token == global.Config().Auth.Keyword {
-		return true
-	}
-
-	return false
+	c.Abort()
 }

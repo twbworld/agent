@@ -24,8 +24,10 @@ func (i *Initializer) timerStart(taskManager *task.Manager) error {
 		return err
 	}
 
-	if err := i.startCronJob(func(ctx context.Context) error { return taskManager.MCPCapabilitiesReloader(ctx) }, "*/30 * * * *", 1*time.Minute); err != nil {
-		return err
+	if len(global.Config().MCPServers) > 0 {
+		if err := i.startCronJob(func(ctx context.Context) error { return taskManager.MCPCapabilitiesReloader(ctx) }, "*/30 * * * *", 1*time.Minute); err != nil {
+			return err
+		}
 	}
 
 	if err := i.startCronJob(taskManager.CleanUpLogs, "0 3 * * *"); err != nil {

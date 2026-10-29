@@ -1,8 +1,10 @@
 package dao
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -11,8 +13,11 @@ import (
 	"github.com/twbworld/agent/model/db"
 )
 
-// DAO 层内部维护的反射字段缓存
-var columnCache sync.Map
+var (
+	// DAO 层内部维护的反射字段缓存
+	columnCache    sync.Map
+	safeColumnName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+)
 
 // getColumns 解析结构体的 db tag 字段, 避免 SELECT *
 func (g *DBGroup) getColumns[T db.DBfunc]() string {
@@ -51,6 +56,8 @@ func (g *DBGroup) GetByCol[T db.DBfunc](dest *T, col string, val any, tx ...*sql
 	query := fmt.Sprintf("SELECT %s FROM `%s` WHERE `%s`=? LIMIT 1", g.getColumns[T](), t.TableName(), col)
 	if len(tx) > 0 && tx[0] != nil {
 		return tx[0].Get(dest, query, val)
+	} else if DB == nil {
+		return errors.New("数据库服务未初始化")
 	}
 	return DB.Get(dest, query, val)
 }
@@ -61,6 +68,8 @@ func (g *DBGroup) SelectWhere[T db.DBfunc](dest *[]T, where string, args []any, 
 	query := fmt.Sprintf("SELECT %s FROM `%s` WHERE %s", g.getColumns[T](), t.TableName(), where)
 	if len(tx) > 0 && tx[0] != nil {
 		return tx[0].Select(dest, query, args...)
+	} else if DB == nil {
+		return errors.New("数据库服务未初始化")
 	}
 	return DB.Select(dest, query, args...)
 }
@@ -88,6 +97,9 @@ func (g *DBGroup) Insert[T db.DBfunc](data map[string]any, tx *sqlx.Tx) error {
 	)
 
 	for k, v := range data {
+		if !safeColumnName.MatchString(k) {
+			return fmt.Errorf("非法列名: %q", k)
+		}
 		fields.WriteString("`")
 		fields.WriteString(k)
 		fields.WriteString("`,")
@@ -122,6 +134,9 @@ func (g *DBGroup) UpdateById[T db.DBfunc](id uint, data map[string]any, tx *sqlx
 	)
 
 	for k, v := range data {
+		if !safeColumnName.MatchString(k) {
+			return fmt.Errorf("非法列名: %q", k)
+		}
 		fmt.Fprintf(&fields, "`%s` = ?,", k)
 		args = append(args, v)
 	}
@@ -150,7 +165,7 @@ func (g *DBGroup) DeleteById[T db.DBfunc](id uint, tx *sqlx.Tx) error {
 // 大多业务下: 直接使用UpdateById即可,不需要加锁
 // 当需要直接修改字段为某个字而不是增加或减少数量时: 利用"version"
 func (g *DBGroup) LockById[T db.DBfunc](id uint, tx *sqlx.Tx) error {
-	if !CanLock {
+	if !CanLock || DB == nil {
 		return nil
 	}
 	var t T

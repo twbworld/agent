@@ -3,6 +3,7 @@ package vector
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"strconv"
 
@@ -93,9 +94,7 @@ func (c *qdrantClient) Upsert(ctx context.Context, collectionName string, docume
 	points := make([]*qdrant.PointStruct, len(documents))
 	for i, doc := range documents {
 		metadata := make(map[string]any, len(doc.Metadata)+1)
-		for k, v := range doc.Metadata {
-			metadata[k] = v
-		}
+		maps.Copy(metadata, doc.Metadata)
 		// 隐藏存储原始的业务ID
 		metadata["_original_id"] = doc.ID
 
@@ -135,17 +134,20 @@ func (c *qdrantClient) DeleteByIDs(ctx context.Context, collectionName string, i
 }
 
 // 向量近邻检索，并将相似度及 Payload 还原回业务数据结构
-func (c *qdrantClient) Search(ctx context.Context, collectionName string, queryEmbedding []float32, topK int) ([]SearchResult, error) {
-	limit := uint64(topK)
-	if limit == 0 {
-		limit = 1
+func (c *qdrantClient) Search(ctx context.Context, collectionName string, queryEmbedding []float32, limit *uint64, scoreThreshold *float32) ([]SearchResult, error) {
+	if limit == nil || *limit == 0 {
+		limit = new(uint64(1))
+	}
+	if scoreThreshold == nil || *scoreThreshold == 0 {
+		scoreThreshold = new(float32(0.1))
 	}
 
 	res, err := c.client.Query(ctx, &qdrant.QueryPoints{
 		CollectionName: collectionName,
 		Query:          qdrant.NewQuery(queryEmbedding...),
-		Limit:          &limit,
+		Limit:          limit,
 		WithPayload:    qdrant.NewWithPayload(true),
+		ScoreThreshold: scoreThreshold,
 	})
 	if err != nil {
 		return nil, err

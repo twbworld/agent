@@ -23,13 +23,6 @@ const (
 	mcpToolQueryOrder     = "query_order"
 	mcpToolQueryOrderList = "query_order_list"
 	mcpToolQueryUser      = "query_user"
-	// 参数名称
-	mcpArgGoodsId = "goods_id"
-	mcpArgOrderId = "order_id"
-)
-
-const (
-	MCPArgUserId = "user_id"
 )
 
 type DashboardService interface {
@@ -63,35 +56,35 @@ func (s *dashboardService) getClientName() (string, error) {
 	return clientName, nil
 }
 
-func (s *dashboardService) getGoodsDetails(ctx context.Context, clientName, goodsID string) (map[string]any, error) {
+func (s *dashboardService) getGoodsDetails(ctx context.Context, clientName, goodsID string) (any, error) {
 	arguments, _ := json.Marshal(common.ToolArgsQuery{GoodsID: goodsID})
 	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryGoods, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryGoods, err)
 	}
 
-	var details map[string]any
+	var details common.QueryGoodsResponse
 	if err := json.Unmarshal([]byte(resultStr), &details); err != nil {
 		return nil, fmt.Errorf("解析MCP返回的商品详情JSON失败: %w, 原始返回: %s", err, resultStr)
 	}
 	return details, nil
 }
 
-func (s *dashboardService) getOrderDetails(ctx context.Context, clientName, orderID string) (map[string]any, error) {
+func (s *dashboardService) getOrderDetails(ctx context.Context, clientName, orderID string) (any, error) {
 	arguments, _ := json.Marshal(common.ToolArgsQuery{OrderID: orderID})
 	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryOrder, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryOrder, err)
 	}
 
-	var details map[string]any
+	var details common.QueryOrderResponse
 	if err := json.Unmarshal([]byte(resultStr), &details); err != nil {
 		return nil, fmt.Errorf("解析MCP返回的订单详情JSON失败: %w, 原始返回: %s", err, resultStr)
 	}
 	return details, nil
 }
 
-func (s *dashboardService) getOrderList(ctx context.Context, clientName, userID string) (map[string]any, error) {
+func (s *dashboardService) getOrderList(ctx context.Context, clientName, userID string) (any, error) {
 	arguments, _ := json.Marshal(common.ToolArgsQuery{
 		UserID:   userID,
 		PageNo:   1,
@@ -102,21 +95,21 @@ func (s *dashboardService) getOrderList(ctx context.Context, clientName, userID 
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryOrderList, err)
 	}
 
-	var details map[string]any
+	var details common.QueryOrderListResponse
 	if err := json.Unmarshal([]byte(resultStr), &details); err != nil {
 		return nil, fmt.Errorf("解析MCP返回的订单详情JSON失败: %w, 原始返回: %s", err, resultStr)
 	}
 	return details, nil
 }
 
-func (s *dashboardService) getUserDetails(ctx context.Context, clientName, userID string) (map[string]any, error) {
+func (s *dashboardService) getUserDetails(ctx context.Context, clientName, userID string) (any, error) {
 	arguments, _ := json.Marshal(common.ToolArgsQuery{UserID: userID})
 	resultStr, err := global.MCPService.ExecuteTool(ctx, clientName, mcpToolQueryUser, jsontext.Value(arguments))
 	if err != nil {
 		return nil, fmt.Errorf("调用MCP工具 %s.%s 失败: %w", clientName, mcpToolQueryUser, err)
 	}
 
-	var details map[string]any
+	var details common.QueryUserResponse
 	if err := json.Unmarshal([]byte(resultStr), &details); err != nil {
 		return nil, fmt.Errorf("解析MCP返回的用户详情JSON失败: %w, 原始返回: %s", err, resultStr)
 	}
@@ -125,7 +118,7 @@ func (s *dashboardService) getUserDetails(ctx context.Context, clientName, userI
 
 func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orderID string) (map[string]any, error) {
 	if global.MCPService == nil {
-		return nil, errors.New("MCP服务未初始化")
+		return nil, errors.New("MCP服务不可用, 请联系管理员")
 	}
 
 	if userID == "" && goodsID == "" && orderID == "" {
@@ -182,10 +175,11 @@ func (s *dashboardService) GetDetails(ctx context.Context, userID, goodsID, orde
 			details, err := s.getGoodsDetails(gCtx, clientName, goodsID)
 			if err != nil {
 				if strings.Contains(err.Error(), "上架") || strings.Contains(err.Error(), "下架") {
-					// 商品可能已下架，商城api会响应mcp错误, 这里模拟一个下架的商品详情返回
-					details = map[string]any{
-						"status": "已下架",
-						"id":     goodsID,
+					// 模拟下架商品详情
+					details = common.QueryGoodsResponse{
+						Status:  "已下架",
+						ID:      goodsID,
+						GoodsID: goodsID,
 					}
 				} else {
 					mu.Lock()

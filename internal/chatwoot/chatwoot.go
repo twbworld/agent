@@ -202,8 +202,6 @@ type Service interface {
 	GetCannedResponses(ctx context.Context) ([]CannedResponse, error)
 	// 创建一个新的预设回复
 	CreateCannedResponse(ctx context.Context, shortCode, content string) (*CannedResponse, error)
-	// 更新一个已存在的预设回复
-	UpdateCannedResponse(ctx context.Context, id int, shortCode, content string) (*CannedResponse, error)
 	// 删除一个预设回复
 	DeleteCannedResponse(ctx context.Context, id int) error
 	//获取用户信息
@@ -251,13 +249,18 @@ func NewClient(baseURL string, accountID int, agentApiToken, botApiToken string,
 		return nil
 	}
 
+	// 克隆默认Transport并显式禁用代理，防止宿主机的全局/环境变量代理(如Clash/v2ray)将 172.1.x 路由劫持导致超时
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+
 	return &client{
 		baseURL:       baseURL,
 		accountID:     accountID,
 		agentApiToken: agentApiToken,
 		botApiToken:   botApiToken,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout:   60 * time.Second,
+			Transport: transport,
 		},
 		log: logger,
 	}
@@ -311,9 +314,9 @@ func (c *client) sendRequest(ctx context.Context, method, path string, token tok
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API请求返回非200状态码: %d, Path: %s, 响应: %s", resp.StatusCode, path, string(bodyBytes))
+		return fmt.Errorf("API请求返回非2xx状态码: %d, Path: %s, 响应: %s", resp.StatusCode, path, string(bodyBytes))
 	}
 
 	if responsePayload != nil {
@@ -353,20 +356,6 @@ func (c *client) CreateCannedResponse(ctx context.Context, shortCode, content st
 	}
 	var response CannedResponse
 	err := c.sendRequest(ctx, "POST", path, agentToken, payload, &response)
-	if err != nil {
-		return nil, err
-	}
-	return &response, nil
-}
-
-func (c *client) UpdateCannedResponse(ctx context.Context, id int, shortCode, content string) (*CannedResponse, error) {
-	path := fmt.Sprintf("/api/v1/accounts/%d/canned_responses/%d", c.accountID, id)
-	payload := map[string]string{
-		"short_code": shortCode,
-		"content":    content,
-	}
-	var response CannedResponse
-	err := c.sendRequest(ctx, "PATCH", path, agentToken, payload, &response)
 	if err != nil {
 		return nil, err
 	}

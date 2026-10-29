@@ -14,7 +14,8 @@ func (t *BotApi) Webhook(ctx *gin.Context) {
 	defer func() {
 		if p := recover(); p != nil {
 			global.Log.Errorln(p)
-			global.Notifier.Send(`系统错误, 请按"/start"重新设置`)
+			_ = global.Notifier.Send(`系统错误, 请按"/start"重新设置`)
+
 			// 兜底返回 200, 避免 TG 官方服务器无限重试
 			ctx.Status(http.StatusOK)
 		}

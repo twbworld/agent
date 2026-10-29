@@ -2,10 +2,13 @@ package common
 
 type ServiceGroup struct {
 	AsyncService AsyncService
+	AlertService AlertService
 }
 
 func NewServiceGroup() ServiceGroup {
+	alert := NewAlertService()
 	return ServiceGroup{
-		AsyncService: NewAsyncService(),
+		AsyncService: NewAsyncService(alert),
+		AlertService: alert,
 	}
 }

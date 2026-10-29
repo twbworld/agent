@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,10 +15,10 @@ import (
 
 // Config 定义 TG 服务所需的配置项
 type Config struct {
+	Id          int64  // 接收通知的目标 TG 账号/群组 ID
 	Token       string // Telegram Bot Token
 	Domain      string // Webhook 回调域名
 	ProjectName string // 项目名称(用于消息前缀标识)
-	TelegramId  int64  // 接收通知的目标 TG 账号/群组 ID
 	Debug       bool   // 是否开启调试模式
 }
 
@@ -35,11 +36,11 @@ func NewNoopClient(log *logrus.Logger) *telegramClient {
 
 // NewTelegramClient 初始化 TG 机器人并配置 Webhook，未配置或失败时降级为无操作模式
 func NewTelegramClient(cfg Config, log *logrus.Logger) (Service, error) {
-	if cfg.Debug || cfg.Token == "" {
-		return &telegramClient{log: log, ProjectName: cfg.ProjectName, TelegramId: cfg.TelegramId}, nil
+	if cfg.Token == "" {
+		return nil, errors.New("Telegram Token 为空，通知服务未启用")
 	}
-	if cfg.Domain == "" {
-		return &telegramClient{log: log, ProjectName: cfg.ProjectName, TelegramId: cfg.TelegramId}, nil
+	if cfg.Domain == "" && !cfg.Debug {
+		return nil, errors.New("Webhook 域名为空，通知服务未启用")
 	}
 
 	// 配置带短超时的 HTTP 客户端，避免网络受阻或不可达时长时间挂起阻塞启动
@@ -86,7 +87,7 @@ func NewTelegramClient(cfg Config, log *logrus.Logger) (Service, error) {
 		bot:         bot,
 		log:         log,
 		ProjectName: cfg.ProjectName,
-		TelegramId:  cfg.TelegramId,
+		Id:          cfg.Id,
 	}, nil
 }
 
@@ -112,7 +113,7 @@ func (c *telegramClient) Send(text string) error {
 	}
 	str.WriteString(text)
 
-	msg := tg.NewMessage(c.TelegramId, str.String())
+	msg := tg.NewMessage(c.Id, str.String())
 	if _, err := c.bot.Send(msg); err != nil {
 		if c.log != nil {
 			c.log.Warnf("发送TG消息失败: %v", err)

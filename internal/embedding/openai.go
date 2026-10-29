@@ -2,9 +2,13 @@ package embedding
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
 	"github.com/sashabaranov/go-openai"
 )
+
+var ErrEmbeddingDown = errors.New("Embedding向量化服务异常或不可用")
 
 type client struct {
 	openAIClient *openai.Client
@@ -43,7 +47,10 @@ func (c *client) CreateEmbeddings(ctx context.Context, texts []string) ([][]floa
 
 	resp, err := c.openAIClient.CreateEmbeddings(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("请求LLM向量化错误: %w", err)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrEmbeddingDown, err)
 	}
 
 	if len(resp.Data) != len(texts) {

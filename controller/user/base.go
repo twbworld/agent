@@ -27,6 +27,17 @@ func (m *BaseApi) Reload(ctx *gin.Context) {
 		return
 	}
 
+	// 校验配置中是否配置了 MCP 服务以及是否存在目标服务
+	mcpConfigs := global.Config().MCPServers
+	if len(mcpConfigs) == 0 {
+		common.Fail(ctx, "MCP服务未启用或未配置")
+		return
+	}
+	if _, ok := mcpConfigs[data.Name]; !ok {
+		common.Fail(ctx, fmt.Sprintf("未在配置中找到名为 '%s' 的MCP服务", data.Name))
+		return
+	}
+
 	service.Common.AsyncService.GoSafe(func() {
 		taskManager := task.NewManager()
 		reloadCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

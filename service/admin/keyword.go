@@ -70,12 +70,15 @@ func (s *keywordService) ListItems(ctx context.Context) ([]*common.KnowledgeItem
 		}
 
 		// 解析更新时间
-		updatedAt, err := time.Parse(time.RFC3339, resp.UpdatedAt)
+		updatedAt, err := time.Parse(time.RFC3339Nano, resp.UpdatedAt)
+		if err != nil {
+			updatedAt, err = time.ParseInLocation(time.DateTime, resp.UpdatedAt, global.Tz)
+		}
 		if err != nil {
 			updatedAt = time.Time{}
 			global.Log.Warnf("解析预设回复 #%d 的更新时间 '%s' 失败: %v", resp.Id, resp.UpdatedAt, err)
 		}
-		updatedAtUnix := updatedAt.Unix()
+		updatedAtUnix := updatedAt.In(global.Tz).Unix()
 
 		// 使用内容的哈希值作为分组的键
 		contentHash := utils.Hash(resp.Content)
@@ -180,7 +183,7 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 	}
 
 	// 4. 调度一个延迟后的“延迟重同步校准”任务
-	debounceDelay := time.Duration(global.Config().Ai.KeywordReloadDebounce) * time.Second
+	debounceDelay := time.Duration(*global.Config().Ai.KeywordReloadDebounce) * time.Second
 	s.taskManager.DebounceKeywordReload(debounceDelay)
 
 	return nil
@@ -208,14 +211,14 @@ func (s *keywordService) DeleteItem(ctx context.Context, itemID string) error {
 
 func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.GenerateQuestionRequest) (*common.GenerateQuestionResponse, error) {
 	if global.LLMService == nil {
-		return nil, errors.New("LLM 服务未初始化")
+		return nil, errors.New("服务暂不可用, 请联系管理员")
 	}
 
-	var prompt enum.SystemPrompt
+	var prompt enum.Prompt
 	if req.Type == "keyword" {
-		prompt = enum.SystemPromptGenQuestionFromKeyword
+		prompt = enum.PromptQuestionFromKeyword
 	} else {
-		prompt = enum.SystemPromptGenQuestionFromContent
+		prompt = enum.PromptQuestionFromContent
 	}
 
 	// 定义符合 Structured Outputs 要求的严格 Schema 约束
@@ -236,7 +239,7 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 
 	// 使用结构化输出调用小模型
 	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-		Size:         enum.ModelSmall,
+		Role:         enum.LLMRoleSummary,
 		SystemPrompt: prompt,
 		Messages: []common.LLMMessage{
 			{Role: openai.ChatMessageRoleUser, Content: req.Context},
@@ -244,7 +247,6 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 		SchemaName:      enum.SchemaNameGenerateQuestion,
 		Schema:          schema,
 		Strict:          true,
-		Temperature:     new(float32(0.5)),
 		DisableThinking: true,
 	})
 	if err != nil {
@@ -321,7 +323,7 @@ func (s *keywordService) findAndDeleteByGroupID(ctx context.Context, groupID str
 	return responsesToDelete, nil
 }
 
-// purgeLocalCaches 对内存、Redis 和 ChromaDB 进行精准的缓存清理。
+// purgeLocalCaches 对内存、Redis 和 VectorDB 进行精准的缓存清理。
 func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses []chatwoot.CannedResponse) error {
 	var shortCodesToDel []string
 	var vectorIDsToDel []string
@@ -365,13 +367,13 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 		})
 	}
 
-	// 清理 ChromaDB
+	// 清理 VectorDB
 	if len(vectorIDsToDel) > 0 && global.VectorDB != nil {
 		g.Go(func() error {
 			if _, err := dao.App.VectorDB.DeleteByIDs(gCtx, vectorIDsToDel); err != nil {
-				return fmt.Errorf("精准清理 ChromaDB 失败: %w", err)
+				return fmt.Errorf("精准清理 VectorDB 失败: %w", err)
 			}
-			global.Log.Debugf("精准清理 ChromaDB 缓存: %v", vectorIDsToDel)
+			global.Log.Debugf("精准清理 VectorDB 缓存: %v", vectorIDsToDel)
 			return nil
 		})
 	}
@@ -381,13 +383,10 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 
 // parseShortCode 从 short_code 字符串中解析类型和文本。
 func (s *keywordService) parseShortCode(shortCode string) (qType enum.KeywordType, qText string) {
-	hybridPrefix := global.Config().Ai.HybridPrefix
-	semanticPrefix := global.Config().Ai.SemanticPrefix
-
-	if hybridPrefix != "" && strings.HasPrefix(shortCode, hybridPrefix) {
-		return enum.KeywordTypeHybrid, strings.TrimPrefix(shortCode, hybridPrefix)
+	if after, ok := strings.CutPrefix(shortCode, enum.HybridPrefix); ok {
+		return enum.KeywordTypeHybrid, after
 	}
-	if after, ok := strings.CutPrefix(shortCode, semanticPrefix); ok {
+	if after, ok := strings.CutPrefix(shortCode, enum.SemanticPrefix); ok {
 		return enum.KeywordTypeSemantic, after
 	}
 	return enum.KeywordTypeExact, shortCode
@@ -397,9 +396,9 @@ func (s *keywordService) parseShortCode(shortCode string) (qType enum.KeywordTyp
 func (s *keywordService) buildShortCode(qType string, qText string) string {
 	switch enum.KeywordType(qType) {
 	case enum.KeywordTypeHybrid:
-		return global.Config().Ai.HybridPrefix + qText
+		return enum.HybridPrefix + qText
 	case enum.KeywordTypeSemantic:
-		return global.Config().Ai.SemanticPrefix + qText
+		return enum.SemanticPrefix + qText
 	default: // EXACT
 		return qText
 	}

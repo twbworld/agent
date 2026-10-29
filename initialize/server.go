@@ -31,7 +31,7 @@ func Start(initCtx context.Context, initializer *Initializer, taskManager *task.
 	initializer.loadData(initCtx, taskManager)
 
 	service.Common = common.NewServiceGroup()
-	service.User = user.NewServiceGroup(service.Common.AsyncService)
+	service.User = user.NewServiceGroup(service.Common.AsyncService, service.Common.AlertService)
 	service.Admin = admin.NewServiceGroup(taskManager, service.Common.AsyncService, global.Notifier)
 
 	initializer.InitGinLog()
@@ -65,7 +65,9 @@ func initGinServer() {
 
 	csrf := http.NewCrossOriginProtection()
 	if global.Config().Domain != "" {
-		csrf.AddTrustedOrigin(global.Config().Domain)
+		if err := csrf.AddTrustedOrigin(global.Config().Domain); err != nil {
+			global.Log.Warnf("添加CSRF可信来源失败 (domain=%s): %v", global.Config().Domain, err)
+		}
 	}
 
 	server = &http.Server{
@@ -112,7 +114,7 @@ func waitForShutdown() {
 // 平滑关闭服务器
 func shutdownServer() {
 	//给程序最多5秒处理余下请求
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	//关闭监听端口

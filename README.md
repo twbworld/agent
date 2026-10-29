@@ -1,90 +1,152 @@
-docker-composer.yaml
-test文件
-改README.md
-格式化/升级go
-试用
+# Mall Agent
 
-# Chatwoot AI Agent
+[![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go)](https://golang.org)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![MCP Spec](https://img.shields.io/badge/MCP-2026--07--28-purple)](https://modelcontextprotocol.io/specification/2026-07-28)
 
-[![CI](https://github.com/twbworld/agent/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/twbworld/agent/actions/workflows/ci.yaml)
-[![](https://img.shields.io/github/tag/twbworld/agent?logo=github)](https://github.com/twbworld/agent)
-![](https://img.shields.io/badge/language-golang-cyan)
-[![](https://img.shields.io/github/license/twbworld/agent)](https://github.com/twbworld/agent/blob/main/LICENSE)
+**Mall Agent** 借助 [Chatwoot](https://www.chatwoot.com/) 打造的高性能、无状态智能客服中间件。
 
-**Chatwoot AI Agent** 是一款基于 Golang 开发的无状态的高性能智能客服中间件。
+采用 **“规则优先、分诊导流、大模型保底”** 的渐进式路由架构，原生支持 **MCP2.0 无状态 Streamable HTTP** 规范，深度融合企业级人机协同（Human-in-the-loop）工作流，在显著降低大模型 Token 成本的同时保证毫秒级响应。
 
-作为 Chatwoot 的“智能大脑”，本项目致力于实现“AI 优先，人机协同”的现代化客服工作流。深度集成了 **MCP (Model Context Protocol)** 与大型语言模型，实现了从精准回复、知识库检索 (RAG) 到多轮复杂推理 (ReAct) 的智能客服全生命周期自动化。
+---
+
+## ⚡ 核心处理流程
+
+消息进入后执行多级过滤与漏斗路由，避免无意义的 LLM 调用：
+
+```text
+[用户入站消息 (Webhook: /api/v1/chat/:webhook_token)]
+  │
+  ├── 1. 时效与幂等拦截 (丢弃 >300s 堆积消息；Redis SetNX 拦截重复推流)
+  ├── 2. 人工介入拦截 (人工宽限期生效中则 AI 静默；富文本/超长文本自动转人工)
+  │
+  ├── 3. 关键词/预设回复 (Redis & 内存 Hash O(1) 匹配 -> 瞬时直接回复)
+  │
+  ├── 4. 向量知识库检索 (Qdrant 语义检索)
+  │     └─ 相似度 >= 阈值 (默认 0.85) ──> 直接回复并沉淀上下文
+  │
+  ├── 5. 分诊台研判 (Small LLM + 结构化输出)
+  │     ├─ 闲聊/非业务咨询 ──> 礼貌拒答
+  │     ├─ 愤怒/焦虑情绪或明确要求 ──> 触发 TransferToHuman
+  │     └─ 意图识别归类 ──> 进入深度推理
+  │
+  └── 6. ReAct 决策循环 (Large LLM + MCP 2.0)
+        ├─ MCP 动态工具调用 (安全注入 user_id，防水平越权数据归属校验)
+        ├─ 本地协同工具 (add_private_note 客服内部便签、transfer_to_human 转人工)
+        └─ 生成最终自然回复并原子追加会话上下文历史 (Redis)
+```
 
 ---
 
 ## ✨ 核心特性
 
-- **🧠 多级智能路由**：构建了 `精确匹配 (Redis)` -> `语义检索 (向量库)` -> `小模型分诊台 (Triage)` -> `大模型推理 (ReAct)` 的漏斗型路由机制，在保证回答质量的同时，大幅降低了大模型 Token 成本并提升了响应速度。
-- **🔌 原生 MCP 工具集成**：支持 Model Context Protocol 协议，大模型可无缝并动态地调用外部业务系统（如查询电商订单、商品库、用户信息等）。
-- **🤝 无缝人机协作 (Human-in-the-loop)**：内置情绪识别与高危意图监控。首创 **人工宽限期 (Grace Period)** 机制，当人工客服介入时 AI 自动“静默”，人工离线后 AI 自动重新接管。
-- **⚡ 企业级高可用设计**：全盘采用 Golang 编写，利用 Redis 分布式锁、上下文超时控制 (Context) 与 Webhook 幂等校验，彻底杜绝高并发场景下的消息雪崩与重复回复。
+- **分级低成本路由**：通过 `精确匹配 -> 向量近邻 -> 小模型分诊 -> 大模型 ReAct` 漏斗，大幅压降 Token 开销。
+- **MCP 2026-07-28 无状态传输**：遵循 MCP 2026-07-28 规范的无状态核心，使用 `StreamableClientTransport` 执行按需 RPC（连接-调用-关闭），彻底免除常驻长连接与服务端 SSE 状态维护负担。
+- **人机无缝协作 (Human-in-the-loop)**：
+    - **动态宽限期 (Grace Period)**：客服发言后自动进入静默宽限期，超时无人工回复且用户再提问时平滑切回 AI 接管。
+    - **单会话单任务管控**：新消息自动中断同会话正在推理中的旧异步任务，并同步更新客户端输入状态指示（Typing indicator）。
+- **企业级稳定性**：全链路内置分布式锁（防击穿 Double-Check、卡片防重发、知识库同步互斥）、带随机抖动（Jitter）的 TTL 策略以及 Context 全局级联超时中断。
+
+---
+
+## 🛠️ 依赖组件
+
+- **Go**: 1.27+
+- **Chatwoot**: **v4.19.0+**
+- **Redis**: 6.0+（用于分布式锁、历史消息缓存、宽限期控制）
+- **Qdrant**: 向量数据库（用于知识库向量检索）
+- 数据库（非必须，预留用）: SQLite3（默认）或 MySQL 8.0+
+
+---
+
+## 🚀 快速启动
+
+> 最低配置:2核4GB
+
+### 方式一：Docker Compose（推荐）
+
+根目录已预置容器化编排环境，准备配置文件后即可一键拉起：
+
+```bash
+docker compose up -d
+```
+
+#### 初次启动闭环步骤
+
+1. **注册账号**：浏览器访问 `http://<宿主机IP>:3000` 创建首个管理员账号。
+2. **体验 `AI 客服知识库`**
+    - 点击左下角头像 -> **个人资料设置** -> 复制最底部的 **访问令牌**。
+    - 填入 `docker-compose.yaml` 中 `agent` 服务的 `CHATWOOT_AGENT_API_TOKEN` 环境变量。
+    - 同时需要在 `docker-compose.yaml` 的 `agent` 服务中填写 LLM 大模型配置：`LLM_SUMMARY_URL`、`LLM_SUMMARY_MODEL`、`LLM_SUMMARY_AUTH`(如需分诊/Agent 使用不同模型，再补充 `LLM_TRIAGE_*`、`LLM_AGENT_*`) , 向量模型配置 `LLM_EMBEDDING_URL` `LLM_EMBEDDING_MODEL` `LLM_EMBEDDING_AUTH`环境变量。。
+    - 访问 `http://<宿主机IP>:8080/admin/keyword?token=xR45QPThJ3vi2k` 即可体验 `AI 客服知识库` 页。
+    - 可观察与 `Chatwoot` 下 `设置-预设回复` 页联动。
+3. **体验 `Chatwoot 客户端`**
+    - 浏览器访问 `http://<宿主机IP>:3000`
+    - 点击菜单 **设置-机器人** -> **添加机器人** 并设置 **Webhook 网址** 为项目回调地址 `http://172.1.1.10/api/v1/chat/YRvrQOMxLTe3nE`, 复制得到Token。
+    - 填入 `docker-compose.yaml` 中 `agent` 服务的 `CHATWOOT_BOT_API_TOKEN` 环境变量。
+    - 点击菜单 **设置-收件箱** -> 添加类型为 **网站** 的 **收件箱** 并从最终的HTML中提取 `websiteToken`, 复制。
+    - 填入 `docker-compose.yaml` 中 `agent` 服务的 `CHATWOOT_WEBSITE_TOKEN` 环境变量; `CHATWOOT_FRONTEND_URL` 填 `http://<宿主机IP>:3000`。
+    - 回到 **收件箱** 页, 编辑刚刚新建的`收件箱`, 点击`机器人配置`, 选择刚才创建的 **机器人**, 更新(保存)。
+    - 点击`机器人配置`旁边的`配置`, 打开 `Require identity validation for all conversations` 开关, 并找到 `Identity Validation` 密钥, 复制。
+    - 填入 `docker-compose.yaml` 中 `agent` 服务的 `CHATWOOT_HMAC_SECRET` 环境变量。
+    - 执行 `docker compose up -d` 。
+    - 访问 `http://<宿主机IP>:8080` 即可体验 `Chatwoot 客户端` 页, (右下角浮窗) 测试发送在 `AI 客服知识库` 页配置的相关语义, Agent 会自动回复你设置的内容。
+    - 测试关键词 `转人工` 等相关语义内容, Agent即可放弃接管。
+4. **体验 `Chatwoot` 客服后台**
+    - 浏览器访问 `http://<宿主机IP>:3000`
+    - 点击 **设置 → 集成 → 仪表板应用** -> **配置 / 添加新的仪表板应用** -> 在 URL 字段填入 `http://<宿主机IP>:8080/admin/dashboard?token=e1bGcftxPcLCWW`，保存。
+    - 在 `会话` 菜单下找到并进入上一节测试的对话。对话顶部可找到上一步添加的 `dashboard` 页。
+    - 后端Agent需要请求MCP获取商城用户信息, Agent没有配置MCP和二开, 就会显示 `MCP服务不可用` 。
+5. （可选）在 `docker-compose.yaml` 中 `agent` 填写 `LLM_TRIAGE_MODEL` `LLM_AGENT_MODEL` 等环境变量以设置合适的大模型, 达到最优效果。 `LLM_SUMMARY_MODEL` 和 `LLM_TRIAGE_MODEL` 为小模型，`LLM_AGENT_MODEL` 为大模型。此外, 配置 `mcp_servers` `storage` `telegram` 等配置可获得完整服务（具体参考config.example.yaml）。
+
+### 方式二：本地源码编译
+
+```bash
+# 1. 准备配置文件
+cp config.example.yaml config.yaml
+
+# 2. 编译并运行
+go build -o agent main.go
+./agent -c config.yaml
+```
+
+---
+
+## 🔗 Chatwoot 平台集成配置
+
+### 1. Webhook 事件订阅
+
+登录 Chatwoot 管理后台 -> **设置** -> **自动化/集成** -> **Webhooks**，新增端点：
+
+- **Webhook URL**：`https://agent.yourdomain.com/api/v1/chat/<your_webhook_token>`
+- **收件箱关联**：进入 **设置 → 收件箱 → 对应收件箱设置 → 机器人配置**，选中该机器人接管对话。
+- **事件订阅**：
+    - `message_created`（核心：接收新消息）
+    - `webwidget_triggered`（会话激活：拉起浮窗并自动推送商品/订单卡片）
+    - `conversation_resolved`（会话结束：终止关联异步任务）
+
+### 2. 客服仪表板应用（Dashboard App）
+
+可在客服接待界面右侧嵌入用户与订单上下文面板：
+
+- **App URL**：`https://agent.yourdomain.com/admin/dashboard?token=your_dashboard_token`
+
+### 3. 知识库管理与 Chatwoot 预设回复联动
+
+系统提供了可视化的知识库管理后台（`static/keyword.html`），可访问以下地址进行维护：
+
+- **知识库后台**：`https://agent.yourdomain.com/admin/keyword?token=your_admin_keyword_token`
+
+#### 联动与匹配规则：
+
+- **双向联动**：在页面上保存或更新知识条目时，系统会并发调用 Chatwoot API 自动同步创建/更新预设回复（Canned Responses）；
+- **三种匹配模式（由短码前缀决定）**：
+    - **普通短码**（如 `发货时效`）：精确匹配（EXACT）。用户输入完全一致时瞬时命中 Redis 返回，不耗费 Token。
+    - **`ai@` 前缀**（如 `ai@如何申请退款`）：语义匹配（AI_SEMANTIC）。后台自动提取标准问题并向量化推入 Qdrant，仅走向量检索。
+    - **`ai+@` 前缀**（如 `ai+@人工服务`）：混合模式（HYBRID）。同时注册至 Redis 精确匹配和 Qdrant 语义检索库。
+
+---
 
 ## 🗺️ 发展规划 (Roadmap)
 
-为了打造更加稳定、可扩展的 AI 架构，项目未来的核心演进计划如下：
-
-- [ ] **上 `cloudwego/eino`：Graph 编排 + 干掉手写 ReAct**
-    - 引入 `cloudwego/eino` 的 openai.NewChatModel 和 tool 组件，把底层 LLM 调用和工具定义切过去。
-    - 用 ChatModelAgent 替换 ChatAuto，把转人工终止逻辑通过 ReturnDirectly + 中间件承载。
-
-## 📂 项目结构
-
-```text
-./
-├── config.yaml          # 项目核心配置文件
-├── controller/          # 路由控制层 (涵盖 Chatwoot Webhook 入口)
-│   ├── admin/           # 后台管理 API
-│   └── user/            # 用户端 Webhook 核心逻辑 (chat.go)
-├── dao/                 # 数据访问层 (Redis/向量数据库等抽象)
-├── internal/            # 核心底层组件 (MCP Client, OpenAI LLM, Chatwoot API等)
-├── model/               # 数据模型、通用结构体与常量枚举
-├── service/             # 业务逻辑服务层 (行为控制 Action, 会话历史 History, 大模型交互等)
-├── static/              # Dashboard 等前端静态资源
-└── task/                # 后台异步任务 (知识库后台重载、MCP 能力同步等)
-```
-
-## 🚀 快速开始
-
-### 1. 环境准备
-
-- Go 1.27+
-- Redis (用于分布式锁、历史记忆、宽限期控制等)
-- ChromaDB (向量检索)
-- Chatwoot 平台实例
-
-### 2. 配置文件
-
-复制并修改配置模板：
-
-```bash
-cp config.example.yaml config.yaml
-```
-
-根据您的环境填写 `config.yaml` 中的 Chatwoot API Token、大模型密钥、MCP 服务地址以及 Redis/数据库连接信息。
-
-### 3. 启动服务
-
-```bash
-# 源码启动
-go run main.go
-
-# 或通过 Docker 容器化运行
-docker build -t chatwoot-ai-agent .
-docker run -d -p 8080:8080 chatwoot-ai-agent
-
-# 或通过 Docker 镜像启动
-docker run -d \
-  --name chatwoot-ai-agent \
-  -p 8080:8080 \
-  -v $(pwd)/config.yaml:/app/config.yaml \
-  ghcr.io/twbworld/agent:latest
-```
-
-### 4. Chatwoot Webhook 配置
-
-在 Chatwoot 设置中新增 Webhook，将事件回调地址指向本服务的对外接口（例如：`http://您的域名/api/user/chat`），勾选所需的事件订阅（如 `message_created`, `webwidget_triggered`）。
+- [ ] 引入 `cloudwego/eino`：使用 `openai.NewChatModel` 和 tool 组件替换底层 LLM 调用与工具定义，用 `ChatModelAgent` 替代当前 `ChatAuto` 循环，并将转人工终止逻辑通过 `ReturnDirectly` + 中间件承载。（`ChatModelAgent` / `ReturnDirectly` 为 eino 规划 API，以实际发布为准。）

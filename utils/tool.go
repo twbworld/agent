@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -43,6 +44,13 @@ func Hash(str string) string {
 func HashBytes(data []byte) string {
 	b := sha256.Sum224(data)
 	return hex.EncodeToString(b[:])
+}
+
+// HmacSHA256 生成 HMAC-SHA256 签名
+func HmacSHA256(key, data string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(data))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func TimeFormat[T timeNumber](t T, loc *time.Location) string {
@@ -203,7 +211,11 @@ func GetTTLWithJitter(baseTTLInSeconds int64) time.Duration {
 	if baseTTLInSeconds <= 0 {
 		return 0
 	}
-	jitter := rand.Int64N(baseTTLInSeconds / 10)
+	jitterRange := baseTTLInSeconds / 10
+	if jitterRange <= 0 {
+		jitterRange = 1
+	}
+	jitter := rand.Int64N(jitterRange)
 	return time.Duration(baseTTLInSeconds+jitter) * time.Second
 }
 

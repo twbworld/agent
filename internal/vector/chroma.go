@@ -136,20 +136,20 @@ func (c *chromaClient) GetAllIDs(ctx context.Context, collectionName string) ([]
 	return ids, nil
 }
 
-func (c *chromaClient) Search(ctx context.Context, collectionName string, queryEmbedding []float32, topK int) ([]SearchResult, error) {
+func (c *chromaClient) Search(ctx context.Context, collectionName string, queryEmbedding []float32, limit *uint64, scoreThreshold *float32) ([]SearchResult, error) {
 	col, err := c.getOrCreateCollection(ctx, collectionName)
 	if err != nil {
 		return nil, err
 	}
 
-	if topK <= 0 {
-		topK = 1
+	if limit == nil || *limit == 0 {
+		limit = new(uint64(1))
 	}
 
 	qr, err := col.Query(
 		ctx,
 		chroma.WithQueryEmbeddings(embeddings.NewEmbeddingFromFloat32(queryEmbedding)),
-		chroma.WithNResults(topK),
+		chroma.WithNResults(int(*limit)),
 		chroma.WithInclude(chroma.IncludeMetadatas, chroma.IncludeDistances),
 	)
 	if err != nil || qr.CountGroups() == 0 {

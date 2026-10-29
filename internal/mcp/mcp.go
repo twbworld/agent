@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -70,8 +69,12 @@ func (c *client) toolCallMetricsMiddleware(next mcp.MethodHandler) mcp.MethodHan
 		}
 
 		toolName := "unknown"
-		if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
-			toolName = callReq.Params.Name
+		if req != nil {
+			if params, ok := req.GetParams().(*mcp.CallToolParams); ok && params != nil {
+				toolName = params.Name
+			} else if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
+				toolName = callReq.Params.Name
+			}
 		}
 
 		start := time.Now()
@@ -137,7 +140,7 @@ func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]co
 		}
 	}
 	if successCount == 0 {
-		return nil, errors.New("所有MCP客户端均初始化失败")
+		log.Warn("所有MCP客户端初次连接均失败")
 	}
 
 	return c, nil

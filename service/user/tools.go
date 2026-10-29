@@ -32,7 +32,7 @@ func getToolDefinitions() []openai.Tool {
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        string(enum.ToolTransferToHuman),
-				Description: "当无法处理、用户要求、情绪激动或涉及高风险业务时，调用此工具转接人工客服。",
+				Description: "当用户要求、无法处理、情绪激动或涉及高风险业务时，调用此工具转接人工客服。",
 				Strict:      true,
 				Parameters: map[string]any{
 					"type": "object",
@@ -57,7 +57,7 @@ func getToolDefinitions() []openai.Tool {
 			Type: openai.ToolTypeFunction,
 			Function: &openai.FunctionDefinition{
 				Name:        string(enum.ToolAddPrivateNote),
-				Description: "添加一条仅客服可见的待处理事项或重要备注",
+				Description: "添加仅客服可见的待处理事项或重要备注",
 				Strict:      true,
 				Parameters: map[string]any{
 					"type": "object",

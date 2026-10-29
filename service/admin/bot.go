@@ -46,6 +46,10 @@ func (t *botService) Webhook(ctx *gin.Context) error {
 }
 
 func (c *handler) handle() error {
+	if c.update == nil || c.update.Message == nil || c.update.Message.Chat == nil {
+		return nil
+	}
+
 	msg := tg.NewMessage(c.update.Message.Chat.ID, "")
 	// ReplyKeyboard位于输入框下的按钮
 	msg.Text, msg.ReplyMarkup, msg.ReplyMarkup = "**Bot服务暂停**", "MarkdownV2", tg.NewReplyKeyboard(

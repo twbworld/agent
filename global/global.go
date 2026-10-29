@@ -1,8 +1,6 @@
 package global
 
 import (
-	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,7 +24,7 @@ var (
 	Version   string
 	configPtr atomic.Pointer[config.Config] //无锁原子操作
 	Log       *logrus.Logger
-	Tz        *time.Location
+	Tz        *time.Location = time.Local
 
 	Notifier         notify.Service = notify.NewNoopClient(nil) // 默认绑定空操作通知实例
 	RedisClient      redis.Service
@@ -50,21 +48,4 @@ func InitConfig(c *config.Config) {
 // Config 获取配置的只读快照 (并发安全)
 func Config() *config.Config {
 	return configPtr.Load()
-}
-
-type CannedResponsesMap struct {
-	sync.RWMutex
-	Data map[string]string
-}
-
-// TaskInfo 封装异步任务的控制信息
-type TaskInfo struct {
-	Cancel    context.CancelFunc
-	MessageID uint
-}
-
-// ActiveTasksMap 用于存储正在进行的异步任务
-type ActiveTasksMap struct {
-	sync.RWMutex
-	Data map[uint]TaskInfo
 }

@@ -2,6 +2,7 @@ package dao
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -22,6 +23,10 @@ type DBGroup struct {
 }
 
 func Tx(ctx context.Context, fc func(tx *sqlx.Tx) error) (err error) {
+	if DB == nil {
+		return errors.New("数据库服务未初始化或未启用")
+	}
+
 	tx, err := DB.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("系统错误(开启事务失败): %w", err)

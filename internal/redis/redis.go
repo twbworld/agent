@@ -27,6 +27,7 @@ const (
 	KeyPrefixMessageHandled      = "agent:msg_handled:"                    // 消息已处理标志(幂等性)
 	KeyPrefixContactCreationLock = "agent:lock:contact_creation:"          // 创建会话的分布式锁
 	KeyPrefixTransferMsgSent     = "agent:transfer_msg_sent:"              // 转人工提示消息已发送的冷却Key
+	KeyPrefixAlertCooldown       = "agent:alert_cooldown:"                 // 告警防抖冷却Key前缀
 )
 
 var ErrNil = redis.Nil
@@ -42,6 +43,8 @@ type Service interface {
 	SetNX(ctx context.Context, key string, value any, expiration time.Duration) *redis.BoolCmd
 	Expire(ctx context.Context, key string, expiration time.Duration) *redis.BoolCmd
 	Ping(ctx context.Context) *redis.StatusCmd
+	// AcquireCooldown 尝试获取防抖/冷却期通行证 (首次返回 true，TTL 内重复触发返回 false)
+	AcquireCooldown(ctx context.Context, prefix, identifier string, ttl time.Duration) bool
 	// 从Redis获取指定会话的聊天记录
 	GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error)
 	// 将聊天记录保存到Redis，并设置过期时间
@@ -124,6 +127,18 @@ func (c *client) Ping(ctx context.Context) *redis.StatusCmd {
 	return c.rdb.Ping(ctx)
 }
 
+func (c *client) AcquireCooldown(ctx context.Context, prefix, identifier string, ttl time.Duration) bool {
+	if ttl <= 0 {
+		return true
+	}
+	key := fmt.Sprintf("%s%s", prefix, identifier)
+	acquired, err := c.rdb.SetNX(ctx, key, "1", ttl).Result()
+	if err != nil {
+		return true // Redis 异常时容错放行，避免吞噬告警
+	}
+	return acquired
+}
+
 func (c *client) GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error) {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 	val, err := c.rdb.Get(ctx, key).Result()
@@ -153,32 +168,39 @@ func (c *client) SetConversationHistory(ctx context.Context, conversationID uint
 func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LLMMessage) error {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 
-	// 使用事务确保原子性
-	err := c.rdb.Watch(ctx, func(tx *redis.Tx) error {
-		val, err := tx.Get(ctx, key).Result()
-		var history []common.LLMMessage
-		if err == redis.Nil {
-			history = []common.LLMMessage{}
-		} else if err != nil {
-			return fmt.Errorf("从Redis获取聊天记录失败: %w", err)
-		} else {
-			if err := json.Unmarshal([]byte(val), &history); err != nil {
-				return fmt.Errorf("反序列化聊天记录失败: %w", err)
+	// Watch 事务在并发冲突时返回 TxFailedErr，重试最多 3 次
+	const maxRetries = 3
+	for range maxRetries {
+		err := c.rdb.Watch(ctx, func(tx *redis.Tx) error {
+			val, err := tx.Get(ctx, key).Result()
+			var history []common.LLMMessage
+			if err == redis.Nil {
+				history = []common.LLMMessage{}
+			} else if err != nil {
+				return fmt.Errorf("从Redis获取聊天记录失败: %w", err)
+			} else {
+				if err := json.Unmarshal([]byte(val), &history); err != nil {
+					return fmt.Errorf("反序列化聊天记录失败: %w", err)
+				}
 			}
-		}
 
-		history = append(history, newMessages...) // 追加多条消息
-		jsonBytes, err := json.Marshal(history)
+			history = append(history, newMessages...)
+			jsonBytes, err := json.Marshal(history)
+			if err != nil {
+				return fmt.Errorf("序列化聊天记录失败: %w", err)
+			}
+
+			_, err = tx.Set(ctx, key, jsonBytes, ttl).Result()
+			return err
+		}, key)
+
+		if errors.Is(err, redis.TxFailedErr) {
+			continue // 事务冲突，重试
+		}
 		if err != nil {
-			return fmt.Errorf("序列化聊天记录失败: %w", err)
+			return fmt.Errorf("追加聊天记录到Redis失败: %w", err)
 		}
-
-		_, err = tx.Set(ctx, key, jsonBytes, ttl).Result()
-		return err
-	}, key)
-
-	if err != nil {
-		return fmt.Errorf("追加聊天记录到Redis失败: %w", err)
+		return nil
 	}
-	return nil
+	return fmt.Errorf("追加聊天记录到Redis失败: 事务冲突重试%d次后仍失败", maxRetries)
 }

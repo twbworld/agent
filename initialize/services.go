@@ -22,6 +22,7 @@ import (
 	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/internal/storage"
 	"github.com/twbworld/agent/internal/vector"
+	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/db"
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
@@ -85,18 +86,18 @@ func (i *Initializer) InitTz() error {
 	return nil
 }
 
-// initNotify 根据配置初始化对应的通知系统 (如 Telegram / Email / 钉钉 等)
+// initNotify 根据配置初始化对应的通知系统 (如 Telegram / 企微 / 钉钉 / 邮箱 等)
 func (i *Initializer) initNotify(ctx context.Context) error {
 	client, err := notify.NewTelegramClient(notify.Config{
+		Id:          global.Config().Telegram.Id,
 		Token:       global.Config().Telegram.Token,
 		Domain:      global.Config().Domain,
 		ProjectName: global.Config().ProjectName,
-		TelegramId:  global.Config().Telegram.Id,
 		Debug:       global.Config().Debug,
 	}, global.Log)
 	if err != nil {
 		global.Notifier = notify.NewNoopClient(global.Log)
-		return fmt.Errorf("通知服务降级为空操作模式: %w", err)
+		return err
 	}
 
 	global.Notifier = client
@@ -134,41 +135,61 @@ func (i *Initializer) redisClose() error {
 
 // initDB 初始化数据库客户端
 func (i *Initializer) initDB(ctx context.Context) error {
+	dbType := global.Config().Database.Type
+	if dbType == "" {
+		global.Log.Info("数据库服务未配置，跳过初始化")
+		global.DBClient = nil
+		dao.DB = nil
+		dao.CanLock = false
+		return nil
+	}
+
 	var (
 		driver  database.Service
 		addrMsg string
 		err     error
 	)
 
-	switch global.Config().Database.Type {
-	case string(enum.MYSQL):
-		hostPort := net.JoinHostPort(global.Config().Database.MysqlHost, global.Config().Database.MysqlPort)
+	switch dbType {
+	case enum.MYSQL:
+		dbCfg := global.Config().Database
+		if dbCfg.MysqlHost == "" || dbCfg.MysqlDBname == "" {
+			global.Log.Info("MySQL配置不完整，跳过数据库初始化")
+			return nil
+		}
+		hostPort := net.JoinHostPort(dbCfg.MysqlHost, dbCfg.MysqlPort)
 		dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s?charset=utf8mb4&parseTime=True&loc=Local",
-			global.Config().Database.MysqlUsername,
-			global.Config().Database.MysqlPassword,
+			dbCfg.MysqlUsername,
+			dbCfg.MysqlPassword,
 			hostPort,
-			global.Config().Database.MysqlDBname,
+			dbCfg.MysqlDBname,
 		)
-		addrMsg = fmt.Sprintf("%s地址: @tcp(%s)/%s", global.Config().Database.Type, hostPort, global.Config().Database.MysqlDBname)
+		addrMsg = fmt.Sprintf("%s地址: @tcp(%s)/%s", dbType, hostPort, dbCfg.MysqlDBname)
 		driver, err = database.NewMysqlClient(ctx, dsn, global.Log)
 
-	case string(enum.SQLITE):
-		fallthrough
+	case enum.SQLITE:
+		sqlitePath := global.Config().Database.SqlitePath
+		if sqlitePath == "" {
+			global.Log.Info("SQLite路径未配置，跳过数据库初始化")
+			return nil
+		}
+		addrMsg = sqlitePath
+		driver, err = database.NewSqliteClient(ctx, sqlitePath, global.Log)
+
 	default:
-		addrMsg = global.Config().Database.SqlitePath
-		driver, err = database.NewSqliteClient(ctx, global.Config().Database.SqlitePath, global.Log)
+		global.Log.Warnf("未知的数据库类型 '%s'，跳过初始化", dbType)
+		return nil
 	}
 
 	if err != nil {
 		return err
 	}
 
-	// 统一绑定全局DAO与预留的 DBClient 实例
 	global.DBClient = driver
 	dao.DB = driver.DB()
 	dao.CanLock = driver.CanLock()
 
-	global.Log.Infof("%s版本: %s; 地址: %s", global.Config().Database.Type, driver.Version(), addrMsg)
+	global.Log.Infof("%s版本: %s; 地址: %s", dbType, driver.Version(), addrMsg)
 
 	// 统一初始化数据表
 	if err = driver.CreateTable(ctx); err != nil {
@@ -187,44 +208,51 @@ func (i *Initializer) dbClose() error {
 
 // initLLM 初始化LLM服务
 func (i *Initializer) initLLM(ctx context.Context) error {
-	if len(global.Config().LLM) == 0 {
-		return fmt.Errorf("LLM服务未配置")
-	}
-
 	llms := global.Config().LLM
 
-	llmClients := make(map[enum.LLMSize]*openai.Client, len(llms))
-	for _, cfg := range llms {
-		config := openai.DefaultConfig(cfg.Auth)
-		config.BaseURL = cfg.Url
+	// 如果三个槽位均未配置，则跳过初始化
+	if llms.Agent.Url == "" && llms.Triage.Url == "" {
+		global.Log.Info("LLM服务未配置，跳过初始化")
+		global.LLMService = nil
+		return nil
+	}
 
-		// 动态获取业务层配置的超时时间作为基准
-		// HTTP客户端的超时时间必须 >= 业务Context的超时时间，否则Context控制将失效
+	llmClients := make(map[enum.LLMRole]*openai.Client)
+	llmConfigs := make(map[enum.LLMRole]*config.LLM)
+
+	// 辅助方法：初始化指定角色的LLM配置
+	setupClient := func(role enum.LLMRole, cfg *config.LLM) {
+		if cfg.Url == "" {
+			return
+		}
+		configObj := openai.DefaultConfig(cfg.Auth)
+		configObj.BaseURL = cfg.Url
+
 		minSafeTimeout := global.Config().Ai.AsyncJobTimeout
-
 		finalTimeout := max(cfg.Timeout, minSafeTimeout)
 
-		config.HTTPClient = &http.Client{
+		configObj.HTTPClient = &http.Client{
 			Timeout:   time.Duration(finalTimeout) * time.Second,
 			Transport: &llmTransport{Base: http.DefaultTransport},
 		}
-		llmClients[enum.LLMSize(cfg.Size)] = openai.NewClientWithConfig(config)
+		llmClients[role] = openai.NewClientWithConfig(configObj)
+		llmConfigs[role] = cfg
 	}
+
+	setupClient(enum.LLMRoleSummary, &llms.Summary)
+	setupClient(enum.LLMRoleTriage, &llms.Triage)
+	setupClient(enum.LLMRoleAgent, &llms.Agent)
 
 	g, gCtx := errgroup.WithContext(ctx)
 	// 并发地对所有配置的LLM服务进行连接测试
-	for _, cfg := range llms {
+	for role, client := range llmClients {
 		g.Go(func() error {
-			size := enum.LLMSize(cfg.Size)
-			client := llmClients[size]
-
-			// 使用 errgroup 的 context，以便在任何一个 goroutine 失败时可以取消其他的
 			reqCtx, cancel := context.WithTimeout(gCtx, 5*time.Second)
 			defer cancel()
 
 			// 通过ListModels接口验证服务是否可用
 			if _, err := client.ListModels(reqCtx); err != nil {
-				return fmt.Errorf("LLM服务无法连接 (size: %s, url: %s): %w", size, cfg.Url, err)
+				return fmt.Errorf("LLM服务无法连接 (role: %s, url: %s): %w", role, llmConfigs[role].Url, err)
 			}
 			return nil
 		})
@@ -237,7 +265,7 @@ func (i *Initializer) initLLM(ctx context.Context) error {
 	global.LLMService = llm.NewClient(
 		global.Log,
 		llmClients,
-		llms,
+		llmConfigs,
 	)
 	global.Log.Info("LLM服务初始化成功")
 	return nil
@@ -291,16 +319,20 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 		global.Config().VectorDB.Auth,
 	)
 	if err != nil {
+		global.VectorDB = nil
 		return fmt.Errorf("VectorDB客户端创建失败: %v", err)
 	}
 
+	hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	// 通过心跳检测验证与VectorDB服务的连接
-	if err = client.Heartbeat(ctx); err != nil {
+	if err = client.Heartbeat(hbCtx); err != nil {
+		_ = client.Close()
+		global.VectorDB = nil
 		return fmt.Errorf("VectorDB服务无法连接 (url: %s): %w", global.Config().VectorDB.Url, err)
 	}
 
 	global.VectorDB = client
-	dao.App.VectorDB.CollectionName = global.Config().VectorDB.CollectionName
 	global.Log.Info("VectorDB服务初始化成功")
 	return nil
 }
@@ -308,7 +340,9 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 // vectorDBClose 关闭VectorDB客户端连接
 func (i *Initializer) vectorDBClose() error {
 	if global.VectorDB != nil {
-		return global.VectorDB.Close()
+		err := global.VectorDB.Close()
+		global.VectorDB = nil // 显式置空，防止残留悬垂指针
+		return err
 	}
 	return nil
 }
@@ -337,8 +371,8 @@ func (i *Initializer) initChatwoot(ctx context.Context) error {
 	client := chatwoot.NewClient(
 		global.Config().Chatwoot.Url,
 		int(global.Config().Chatwoot.AccountId),
-		global.Config().Chatwoot.Auth,
-		global.Config().Chatwoot.BotAuth,
+		global.Config().Chatwoot.AgentApiToken,
+		global.Config().Chatwoot.BotApiToken,
 		global.Log,
 	)
 	if client == nil {
@@ -361,7 +395,7 @@ func (i *Initializer) initChatwoot(ctx context.Context) error {
 func (i *Initializer) initStorage(ctx context.Context) error {
 	cfg := global.Config().Storage
 	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKeyId == "" || cfg.AccessKeySecret == "" {
-		global.Log.Info("Storage配置不完整，跳过初始化")
+		global.Log.Warn("Storage配置不完整，跳过初始化")
 		global.StorageService = nil
 		return nil
 	}

@@ -14,10 +14,18 @@ import (
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
+	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
 )
+
+var ignoredHistoryMessages = map[string]struct{}{
+	string(enum.ReplyMsgTransferSuccess):       {},
+	string(enum.ReplyMsgTransferError):         {},
+	string(enum.ReplyMsgUnsupportedAttachment): {},
+	string(enum.ReplyMsgPromptTooLong):         {},
+}
 
 var DefaultChatwootAdapter Adapter = new(chatwootAdapter)
 
@@ -35,6 +43,8 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 	}
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 
+	// fmt.Printf("原始请求=====%s\n", string(bodyBytes))
+
 	var eventFinder common.Event
 	if err := json.Unmarshal(bodyBytes, &eventFinder); err != nil {
 		return nil, errors.New("解析事件类型失败")
@@ -47,9 +57,21 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 		if err := json.Unmarshal(bodyBytes, &req); err != nil {
 			return nil, err
 		}
+
+		// 拦截无效的匿名/异常游客，防止向底层渠道下发无效创建请求
+		if req.Contact.ID == 0 {
+			return nil, nil
+		}
+
+		sourceID := req.SourceID
+		if sourceID == "" && req.Contact.Identifier != nil {
+			sourceID = *req.Contact.Identifier
+		}
+
 		return &InboundEvent{
-			Type:        EventSessionTriggered,
+			Type:        EventWebwidgetTriggered,
 			ContactID:   strconv.FormatUint(uint64(req.Contact.ID), 10),
+			SourceID:    sourceID,
 			CustomAttrs: req.Contact.CustomAttributes,
 		}, nil
 
@@ -61,21 +83,43 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 		}
 		var createdAt time.Time
 		if req.CreatedAt != "" {
-			createdAt, _ = time.Parse(time.RFC3339, req.CreatedAt)
+			var err error
+			// 优先解析含纳秒/毫秒的 RFC3339 格式
+			createdAt, err = time.Parse(time.RFC3339Nano, req.CreatedAt)
+			if err != nil {
+				// 兜底解析无时区偏移行格式 "YYYY-MM-DD HH:MM:SS"
+				createdAt, err = time.ParseInLocation(time.DateTime, req.CreatedAt, global.Tz)
+			}
+			if err != nil {
+				// 兜底尝试解析秒级 Unix 时间戳字符串
+				if ts, parseErr := strconv.ParseInt(req.CreatedAt, 10, 64); parseErr == nil {
+					createdAt = time.Unix(ts, 0).In(global.Tz)
+				}
+			}
 		}
+		var currentTeamID *int
+		if req.Conversation.Meta.Team != nil {
+			currentTeamID = &req.Conversation.Meta.Team.ID
+		}
+
 		return &InboundEvent{
-			Type:      EventMessageCreated,
-			SessionID: strconv.FormatUint(uint64(req.Conversation.ID), 10),
+			Type:          EventMessageCreated,
+			SessionID:     strconv.FormatUint(uint64(req.Conversation.ID), 10),
+			CurrentTeamID: currentTeamID,
 			Message: &InboundMessage{
 				SessionID:      strconv.FormatUint(uint64(req.Conversation.ID), 10),
+				Status:         string(req.Conversation.Status),
 				MessageID:      strconv.FormatUint(uint64(req.ID), 10),
 				SenderID:       strconv.FormatUint(uint64(req.Sender.ID), 10),
 				Content:        req.Content,
-				IsFromUser:     req.MessageType == chatwoot.MessageTypeIncoming && req.Sender.Type == chatwoot.SenderContact,
+				IsFromUser:     req.MessageType == chatwoot.MessageTypeIncoming && (req.Sender.Type == chatwoot.SenderContact || req.Sender.Type == ""),
+				IsFromBot:      req.Sender.Type == chatwoot.SenderAgentBot,
 				IsPrivate:      req.Private,
 				HasAttachments: len(req.Attachments) > 0,
+				Identifier:     req.Sender.Identifier,
 				CreatedAt:      createdAt,
 				CustomAttrs:    req.Conversation.Meta.Sender.CustomAttributes,
+				CurrentTeamID:  currentTeamID,
 			},
 		}, nil
 
@@ -86,7 +130,7 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 			return nil, errors.New("解析会话结束事件失败")
 		}
 		return &InboundEvent{
-			Type:      EventSessionResolved,
+			Type:      EventConversationResolved,
 			SessionID: strconv.FormatUint(uint64(req.ID), 10),
 		}, nil
 
@@ -142,12 +186,9 @@ func (a *chatwootAdapter) TransferToHuman(ctx context.Context, sessionID string,
 		return err
 	}
 
-	// 决定面向客户的通知文案（支持自定义传参覆盖，缺省走业务规则自动推导）
-	userMsg := string(enum.ReplyMsgTransferSuccess)
-	if len(replyMsg) > 0 && replyMsg[0] != "" {
+	var userMsg string
+	if len(replyMsg) > 0 {
 		userMsg = replyMsg[0]
-	} else if reason == enum.TransferToHuman2 || reason == enum.TransferToHuman5 {
-		userMsg = string(enum.ReplyMsgAiRetrying)
 	}
 
 	// 第一阶段：并发执行“发送消息”和“创建仅客服可见的私密备注”
@@ -178,7 +219,7 @@ func (a *chatwootAdapter) SetSessionPending(ctx context.Context, sessionID strin
 }
 
 // AssignSession 根据上下文属性路由分流：商品进售前团队、订单进售后团队，其余走默认兜底
-func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, attrs common.CustomAttributes) error {
+func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, attrs common.CustomAttributes, currentTeamID *int) error {
 	convID, err := strconv.ParseUint(sessionID, 10, 64)
 	if err != nil || global.ChatwootService == nil {
 		return err
@@ -200,6 +241,12 @@ func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, a
 	if targetTeamID == 0 {
 		return nil
 	}
+	// 如果知道当前团队，并且与目标团队相同，则跳过以避免不必要的API调用
+	if currentTeamID != nil && *currentTeamID == targetTeamID {
+		global.Log.Debugf("会话 %s 已分配给目标团队 %d，跳过重复分配", sessionID, targetTeamID)
+		return nil
+	}
+
 	return global.ChatwootService.AssignTeam(ctx, uint(convID), targetTeamID)
 }
 
@@ -215,6 +262,12 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 		return nil, err
 	}
 
+	// 计算历史消息的最大保留时间，过滤远古对话
+	var historyMaxAgeCutoff int64
+	if *global.Config().Ai.HistoryMaxAge > 0 {
+		historyMaxAgeCutoff = time.Now().Unix() - *global.Config().Ai.HistoryMaxAge
+	}
+
 	// 第一次遍历：构建消息ID到内容的映射，便于快速回溯引用消息内容
 	contentMap := make(map[uint]string, len(rawMsgs))
 	for _, m := range rawMsgs {
@@ -225,18 +278,25 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 
 	history := make([]common.LLMMessage, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
+		// 过滤掉超过历史最大保留时间的旧消息
+		if historyMaxAgeCutoff > 0 && m.CreatedAt < historyMaxAgeCutoff {
+			continue
+		}
 		// 过滤客服私密备注、空文本消息及富文本卡片
 		if m.Private || m.Content == "" || m.ContentType == chatwoot.ContentTypeCards {
 			continue
 		}
-		// 过滤当前处理中的用户最新提问，避免提示词上下文重复
-		if m.MessageType == chatwoot.MessageDirectionIncoming && m.Sender.Type == chatwoot.SenderContact && m.Content == currentMsg {
-			continue
+
+		// 过滤掉转人工等系统提示消息，避免污染LLM上下文
+		if m.MessageType == chatwoot.MessageDirectionOutgoing {
+			if _, ok := ignoredHistoryMessages[m.Content]; ok {
+				continue
+			}
 		}
 
 		var role string
 		switch {
-		case m.MessageType == chatwoot.MessageDirectionIncoming && m.Sender.Type == chatwoot.SenderContact:
+		case m.MessageType == chatwoot.MessageDirectionIncoming && (m.Sender.Type == chatwoot.SenderContact || m.Sender.Type == ""):
 			role = openai.ChatMessageRoleUser
 		case m.MessageType == chatwoot.MessageDirectionOutgoing:
 			role = openai.ChatMessageRoleAssistant
@@ -254,4 +314,64 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 		history = append(history, common.LLMMessage{Role: role, Content: content})
 	}
 	return history, nil
+}
+
+// EnsureActiveSession 确保联系人有一个活跃的会话：新用户创建，老用户复活
+func (a *chatwootAdapter) EnsureActiveSession(ctx context.Context, contactIDStr, sourceID string) (string, error) {
+	if global.ChatwootService == nil {
+		return "", errors.New("chatwoot服务未启用")
+	}
+	contactID, err := strconv.ParseUint(contactIDStr, 10, 64)
+	if err != nil {
+		return "", err
+	}
+
+	// 引入分布式锁防止并发创建会话（常见于前端重复触发或高并发刷新）
+	if global.RedisClient != nil {
+		lockKey := fmt.Sprintf("%s%d", redis.KeyPrefixContactCreationLock, contactID)
+		acquired, err := global.RedisClient.SetNX(ctx, lockKey, 1, 5*time.Second).Result()
+		if err != nil {
+			return "", fmt.Errorf("获取联系人创建锁失败: %w", err)
+		}
+		if !acquired {
+			return "", fmt.Errorf("联系人 %d 会话处理正在进行中，跳过并发", contactID)
+		}
+		defer func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = global.RedisClient.Del(bgCtx, lockKey)
+		}()
+	}
+
+	conversations, err := global.ChatwootService.GetContactConversations(ctx, uint(contactID))
+	if err != nil {
+		return "", err
+	}
+
+	if len(conversations) == 0 {
+		// 新用户，无历史会话 -> 主动创建会话
+		if sourceID == "" {
+			return "", errors.New("无历史会话且缺少 source_id，无法主动创建会话")
+		}
+		global.Log.Debugf("联系人 %d 为新用户，正在主动创建会话...", contactID)
+		newID, err := global.ChatwootService.CreateConversation(ctx, sourceID)
+		if err != nil {
+			return "", err
+		}
+		return strconv.FormatUint(uint64(newID), 10), nil
+	}
+
+	// 老用户 -> 取最近的一个会话
+	lastConv := conversations[0]
+	targetSessionID := strconv.FormatUint(uint64(lastConv.ID), 10)
+
+	// 如果会话已解决，强制复活（改为 Open 状态）
+	if lastConv.Status == chatwoot.ConversationStatusResolved {
+		global.Log.Debugf("检测到用户 %d 重返，正在复活旧会话 %d", contactID, lastConv.ID)
+		if err := global.ChatwootService.SetConversationStatus(ctx, lastConv.ID, chatwoot.ConversationStatusOpen); err != nil {
+			return "", fmt.Errorf("复活会话 %d 失败: %w", lastConv.ID, err)
+		}
+	}
+
+	return targetSessionID, nil
 }

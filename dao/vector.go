@@ -9,6 +9,7 @@ import (
 
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/vector"
+	"github.com/twbworld/agent/model/enum"
 )
 
 // CannedResponseVectorIDPrefix 是向量数据库中快捷回复文档ID的前缀
@@ -30,20 +31,15 @@ type SearchResult struct {
 	SourceID   int64
 }
 
-type VectorDB struct {
-	CollectionName string
-}
+type VectorDB struct{}
 
 // BatchUpsert 将文档批量插入或更新到向量数据库
 func (d *VectorDB) BatchUpsert(ctx context.Context, documents []vector.Document) (int, error) {
-	if global.VectorDB == nil {
-		return 0, fmt.Errorf("向量数据库客户端未初始化")
-	}
-	if len(documents) == 0 {
+	if global.VectorDB == nil || len(documents) == 0 {
 		return 0, nil
 	}
 
-	err := global.VectorDB.Upsert(ctx, d.CollectionName, documents)
+	err := global.VectorDB.Upsert(ctx, enum.VectorCollectionName, documents)
 	if err != nil {
 		return 0, fmt.Errorf("批量更新/插入文档到向量数据库失败: %w", err)
 	}
@@ -54,11 +50,11 @@ func (d *VectorDB) BatchUpsert(ctx context.Context, documents []vector.Document)
 // PruneStale 清理已被删除的旧关键字
 func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, error) {
 	if global.VectorDB == nil {
-		return 0, fmt.Errorf("向量数据库客户端未初始化")
+		return 0, nil
 	}
 
 	// 1. 获取集合内所有的向量ID
-	existingIDs, err := global.VectorDB.GetAllIDs(ctx, d.CollectionName)
+	existingIDs, err := global.VectorDB.GetAllIDs(ctx, enum.VectorCollectionName)
 	if err != nil {
 		return 0, fmt.Errorf("从向量数据库获取所有文档ID失败: %w", err)
 	}
@@ -88,20 +84,23 @@ func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, err
 	}
 
 	// 4. 批量清除过期文档
-	return global.VectorDB.DeleteByIDs(ctx, d.CollectionName, staleIDs)
+	return global.VectorDB.DeleteByIDs(ctx, enum.VectorCollectionName, staleIDs)
 }
 
 // Search 根据查询文本从向量数据库中获取最相似的内容
-func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK int) ([]SearchResult, error) {
+func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, limit int64, scoreThreshold float32) ([]SearchResult, error) {
 	if global.VectorDB == nil {
-		return nil, fmt.Errorf("向量数据库客户端未初始化")
+		return nil, sql.ErrNoRows
 	}
 
-	if topK <= 0 {
-		topK = 1
+	if limit <= 0 {
+		limit = 1
+	}
+	if scoreThreshold <= 0 {
+		scoreThreshold = 0.1
 	}
 
-	res, err := global.VectorDB.Search(ctx, d.CollectionName, queryEmbedding, topK)
+	res, err := global.VectorDB.Search(ctx, enum.VectorCollectionName, queryEmbedding, new(uint64(limit)), &scoreThreshold)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -152,8 +151,8 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, topK in
 
 // DeleteByIDs 根据ID列表批量删除向量数据
 func (d *VectorDB) DeleteByIDs(ctx context.Context, ids []string) (int, error) {
-	if global.VectorDB == nil {
-		return 0, fmt.Errorf("向量数据库客户端未初始化")
+	if global.VectorDB == nil || len(ids) == 0 {
+		return 0, nil
 	}
-	return global.VectorDB.DeleteByIDs(ctx, d.CollectionName, ids)
+	return global.VectorDB.DeleteByIDs(ctx, enum.VectorCollectionName, ids)
 }

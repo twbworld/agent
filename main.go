@@ -35,8 +35,7 @@ func main() {
 	defer cancelInit()
 
 	if err := initSvc.Run(ctxInit); err != nil {
-		global.Log.Errorf("关键服务初始化失败，程序终止: %v", err)
-		return
+		global.Log.Fatalf("关键服务初始化失败，程序终止: %v", err)
 	}
 
 	if initialize.Act != "" {

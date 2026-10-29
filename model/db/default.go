@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"reflect"
 	"sync"
 	"time"
@@ -22,12 +23,20 @@ type BaseField struct {
 	UpdatedAt int64 `db:"updated_at" json:"-"`
 }
 
-func (b *BaseField) CreatedAtFormat() string {
-	return utils.TimeFormat(b.CreatedAt, Tz)
+func (b *BaseField) CreatedAtFormat(loc ...*time.Location) string {
+	targetLoc := cmp.Or(Tz, time.Local)
+	if len(loc) > 0 && loc[0] != nil {
+		targetLoc = loc[0]
+	}
+	return utils.TimeFormat(b.CreatedAt, targetLoc)
 }
 
-func (b *BaseField) UpdateAtFormat() string {
-	return utils.TimeFormat(b.UpdatedAt, Tz)
+func (b *BaseField) UpdateAtFormat(loc ...*time.Location) string {
+	targetLoc := cmp.Or(Tz, time.Local)
+	if len(loc) > 0 && loc[0] != nil {
+		targetLoc = loc[0]
+	}
+	return utils.TimeFormat(b.UpdatedAt, targetLoc)
 }
 
 type dbTag struct {

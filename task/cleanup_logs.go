@@ -21,7 +21,7 @@ func (m *Manager) CleanUpLogs(ctx context.Context) error {
 		return err
 	}
 
-	retentionDays := global.Config().LogRetentionDays
+	retentionDays := *global.Config().LogRetentionDays
 	if retentionDays == 0 {
 		global.Log.Info("日志清理功能已禁用 (log_retention_days = 0)")
 		return nil

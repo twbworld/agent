@@ -41,11 +41,14 @@ type LLMMessage struct {
 
 // TriageResult 结构体定义了分诊台LLM返回的JSON格式
 type TriageResult struct {
-	Intent  string `json:"intent"`
+	// 用户意图
+	Intent string `json:"intent"`
+	// 用户情绪
 	Emotion string `json:"emotion"`
+	// 紧急程度
 	Urgency string `json:"urgency"`
 	// 匹配到的参考问题编号 (0表示无匹配)
-	AnswerID int `json:"answer_id"`
+	MatchedQuestionIndex int `json:"matched_question_index"`
 }
 
 // LLMComplexResponse 定义了大型LLM复杂生成的最终结构化输出格式
@@ -55,7 +58,7 @@ type LLMComplexResponse struct {
 	Reply           string               `json:"reply"`                     // 给用户的最终回复文本
 }
 
-// --- 下列为 Function Calling 专用的参数结构 ---
+// --- 下列为本地 Function Calling 专用的参数结构 ---
 
 // ToolArgsTransfer 对应转人工工具参数
 type ToolArgsTransfer struct {
@@ -65,13 +68,4 @@ type ToolArgsTransfer struct {
 // ToolArgsPrivateNote 添加私密备注工具参数
 type ToolArgsPrivateNote struct {
 	Note string `json:"note"`
-}
-
-// ToolArgsQuery 对应 Dashboard (MCP) 业务的通用查询参数
-type ToolArgsQuery struct {
-	GoodsID  string `json:"goods_id,omitempty"`
-	OrderID  string `json:"order_id,omitempty"`
-	UserID   string `json:"user_id,omitempty"`
-	PageNo   int    `json:"page_no,omitempty"`
-	PageSize int    `json:"page_size,omitempty"`
 }

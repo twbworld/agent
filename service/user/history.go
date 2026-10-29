@@ -2,7 +2,6 @@ package user
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -36,12 +35,12 @@ func (s *historyService) convID(sessionID string) uint {
 }
 
 func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]common.LLMMessage, error), forceFetch ...bool) ([]common.LLMMessage, error) {
+	if global.RedisClient == nil {
+		return fetcher(ctx)
+	}
+
 	isForce := len(forceFetch) > 0 && forceFetch[0]
 	cID := s.convID(sessionID)
-
-	if global.RedisClient == nil {
-		return nil, errors.New("Redis客户端未初始化")
-	}
 
 	// 1. 尝试从 Redis 缓存优先读取
 	if !isForce {
@@ -93,7 +92,7 @@ func (s *historyService) Append(ctx context.Context, sessionID string, messages 
 		return nil
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
-	ttl := utils.GetTTLWithJitter(global.Config().Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(*global.Config().Redis.ConversationHistoryTTL)
 	return global.RedisClient.AppendToConversationHistory(ctx, s.convID(sessionID), ttl, messages...)
 }
 
@@ -102,6 +101,6 @@ func (s *historyService) Set(ctx context.Context, sessionID string, history []co
 		return nil
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
-	ttl := utils.GetTTLWithJitter(global.Config().Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(*global.Config().Redis.ConversationHistoryTTL)
 	return global.RedisClient.SetConversationHistory(ctx, s.convID(sessionID), history, ttl)
 }

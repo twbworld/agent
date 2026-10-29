@@ -26,7 +26,7 @@ type ossClient struct {
 func NewOSSClient(cfg config.Storage, location *time.Location) (Service, error) {
 	// 增加未使用时的开关检测
 	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKeyId == "" || cfg.AccessKeySecret == "" {
-		return &ossClient{config: cfg, location: location}, nil
+		return nil, nil
 	}
 
 	// oss SDK 的 Endpoint 不包含协议头，如果配置中包含了协议头，需要去除

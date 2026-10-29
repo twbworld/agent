@@ -6,21 +6,19 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
-	"github.com/twbworld/agent/internal/llm"
 	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/internal/vector"
-	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
 )
+
+const MaxShortCodeLength = 255
 
 // KeywordReloader 作为总同步/审计任务，从 Chatwoot 拉取全量数据，
 // 并与上次同步时间对比，找出增量数据进行处理，同时清理已不存在的旧数据。
@@ -69,7 +67,7 @@ func (m *Manager) KeywordReloader(ctx context.Context) error {
 	}
 
 	// 增加“自冷却”机制，避免短时间内重复执行
-	minSyncInterval := time.Duration(global.Config().Ai.KeywordSyncInterval) * time.Second
+	minSyncInterval := time.Duration(*global.Config().Ai.KeywordSyncInterval) * time.Second
 	if !lastSyncTime.IsZero() && time.Since(lastSyncTime) < minSyncInterval {
 		global.Log.Infof("距离上次成功同步不足 %v，跳过本次任务", minSyncInterval)
 		return nil
@@ -165,7 +163,7 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 	}
 
 	var documentsForVectorDB []vector.Document
-	if len(semanticRules) > 0 {
+	if len(semanticRules) > 0 && global.VectorDB != nil {
 		var err error
 		documentsForVectorDB, err = m.generateVectorDocs(ctx, semanticRules)
 		if err != nil {
@@ -204,62 +202,31 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 
 // generateVectorDocs 为语义规则生成向量文档。
 func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.CannedResponse) ([]vector.Document, error) {
-	if global.LLMService == nil || global.EmbeddingService == nil {
-		return nil, errors.New("LLM或Embedding服务未初始化")
-	}
-
-	type semanticJob struct {
-		resp             chatwoot.CannedResponse
-		standardQuestion string
-	}
-
-	completedJobs := make([]semanticJob, 0, len(rules))
-	var mu sync.Mutex
-	var llmGroup errgroup.Group
-	llmGroup.SetLimit(10)
-
-	for _, resp := range rules {
-		llmGroup.Go(func() error {
-			_, seedQuestion := m.parseShortCode(resp.ShortCode)
-			if seedQuestion == "" {
-				return nil
-			}
-
-			respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-				Size:         enum.ModelSmall,
-				SystemPrompt: enum.SystemPromptGenQuestionFromKeyword,
-				Messages: []common.LLMMessage{
-					{Role: openai.ChatMessageRoleUser, Content: seedQuestion},
-				},
-				Temperature:     new(global.Config().Ai.TriageTemperature),
-				DisableThinking: true,
-			})
-			if err != nil {
-				global.Log.Warnf("为ID %d 的内容生成标准问题失败: %v", resp.Id, err)
-				return nil
-			}
-
-			standardQuestion := strings.Trim(respMsg.Content, `"'。， `)
-			if standardQuestion == "" {
-				return nil
-			}
-
-			mu.Lock()
-			completedJobs = append(completedJobs, semanticJob{resp: resp, standardQuestion: standardQuestion})
-			mu.Unlock()
-			return nil
-		})
-	}
-	_ = llmGroup.Wait()
-
-	if len(completedJobs) == 0 {
+	if global.EmbeddingService == nil || global.VectorDB == nil {
+		global.Log.Debugln("向量化或向量数据库服务未启用，跳过生成向量文档")
 		return nil, nil
 	}
 
-	// 此处已有预分配，保持原样
-	questionsToEmbed := make([]string, len(completedJobs))
-	for i, job := range completedJobs {
-		questionsToEmbed[i] = job.standardQuestion
+	type semanticJob struct {
+		resp     chatwoot.CannedResponse
+		question string
+	}
+
+	validJobs := make([]semanticJob, 0, len(rules))
+	for _, resp := range rules {
+		_, question := m.parseShortCode(resp.ShortCode)
+		if question = strings.TrimSpace(question); question != "" {
+			validJobs = append(validJobs, semanticJob{resp: resp, question: question})
+		}
+	}
+
+	if len(validJobs) == 0 {
+		return nil, nil
+	}
+
+	questionsToEmbed := make([]string, len(validJobs))
+	for i, job := range validJobs {
+		questionsToEmbed[i] = job.question
 	}
 
 	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config().LLMEmbedding.BatchTimeout)*time.Second)
@@ -269,13 +236,12 @@ func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.Canne
 		return nil, fmt.Errorf("批量创建向量失败: %w", err)
 	}
 
-	// 优化3：精准预分配 documents 切片空间
-	documents := make([]vector.Document, 0, len(completedJobs))
-	for i, job := range completedJobs {
+	documents := make([]vector.Document, 0, len(validJobs))
+	for i, job := range validJobs {
 		documents = append(documents, vector.Document{
 			ID: fmt.Sprintf("%s%d", dao.CannedResponseVectorIDPrefix, job.resp.Id),
 			Metadata: map[string]any{
-				dao.VectorMetadataKeyQuestion: job.standardQuestion,
+				dao.VectorMetadataKeyQuestion: job.question,
 				dao.VectorMetadataKeyAnswer:   job.resp.Content,
 				dao.VectorMetadataKeySourceID: int64(job.resp.Id),
 			},
@@ -313,7 +279,11 @@ func (m *Manager) syncExactMatchCache(ctx context.Context, exactMatchRules []cha
 	global.CannedResponses.Data = tempMap
 	global.CannedResponses.Unlock()
 
-	global.Log.Infof("成功加载 %d 条精确匹配关键词到内存和Redis", len(tempMap))
+	if len(tempMap) > 0 {
+		global.Log.Infof("成功加载 %d 条精确匹配关键词到内存和Redis", len(tempMap))
+	} else {
+		global.Log.Debugln("没有精确匹配关键词需要加载")
+	}
 	return nil
 }
 
@@ -343,13 +313,10 @@ func (m *Manager) updateInMemoryMap(responses []chatwoot.CannedResponse) {
 
 // parseShortCode 是一个统一的 short_code 解析辅助函数
 func (m *Manager) parseShortCode(shortCode string) (qType enum.KeywordType, qText string) {
-	hybridPrefix := global.Config().Ai.HybridPrefix
-	semanticPrefix := global.Config().Ai.SemanticPrefix
-
-	if hybridPrefix != "" && strings.HasPrefix(shortCode, hybridPrefix) {
-		return enum.KeywordTypeHybrid, strings.TrimPrefix(shortCode, hybridPrefix)
+	if after, ok := strings.CutPrefix(shortCode, enum.HybridPrefix); ok {
+		return enum.KeywordTypeHybrid, after
 	}
-	if after, ok := strings.CutPrefix(shortCode, semanticPrefix); ok {
+	if after, ok := strings.CutPrefix(shortCode, enum.SemanticPrefix); ok {
 		return enum.KeywordTypeSemantic, after
 	}
 	return enum.KeywordTypeExact, shortCode
@@ -383,9 +350,8 @@ func (m *Manager) LoadKeywords(ctx context.Context) error {
 	global.CannedResponses.RUnlock()
 
 	if mapLen == 0 {
-		// 如果执行同步后内存依然为空，可能意味着同步被跳过（其他实例持有锁）但最终数据仍未加载成功。
-		// 这是一个潜在的启动问题，因此返回错误。
-		return errors.New("执行同步后，内存中的快捷回复数据仍为空")
+		// 允许零知识库启动。全新系统无数据属于正常业务状态。仅作警告记录，不阻断系统启动。
+		global.Log.Warn("执行同步后，内存中的快捷回复数据为空 (可能尚未在Chatwoot中配置预设回复，或正在等待其他实例同步完成)")
 	}
 
 	return nil
@@ -405,7 +371,7 @@ func (m *Manager) classifyResponse(resp chatwoot.CannedResponse) (isSemantic boo
 	if qType == enum.KeywordTypeExact || qType == enum.KeywordTypeHybrid {
 		rule := resp
 		rule.ShortCode = strings.ToLower(qText)
-		if utf8.RuneCountInString(rule.ShortCode) > int(global.Config().Ai.MaxShortCodeLength) {
+		if utf8.RuneCountInString(rule.ShortCode) > MaxShortCodeLength {
 			global.Log.Warnf("short_code 超出长度限制，已跳过: %s", rule.ShortCode)
 		} else {
 			exactRule = &rule

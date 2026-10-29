@@ -83,7 +83,7 @@
     }
 
     // 监听来自uni-app的消息
-    window.onUniAppMessage = function(message) {
+    window.onUniAppMessage = function (message) {
       console.log('收到uni-app消息:', message);
 
       // 根据消息类型处理不同的操作
@@ -115,8 +115,8 @@
     };
 
     // 页面加载完成后发送ready消息给uni-app
-    window.addEventListener('load', function() {
-      setTimeout(function() {
+    window.addEventListener('load', function () {
+      setTimeout(function () {
         // 通知uni-app页面已准备就绪
         sendMessage('ready', {
           url: window.location.href,
@@ -145,8 +145,8 @@
     // ========== Chatwoot SDK 部分 ==========
 
     (function (d, t) {
-      var BASE_URL = "http://192.168.3.111:3000";
-      var WEBSITE_TOKEN = '7Lwg9fZnczpy18q8ZqvPfW1V';
+      var BASE_URL = "{{.FrontendUrl}}";
+      var WEBSITE_TOKEN = "{{.WebsiteToken}}";
 
       var g = d.createElement(t), s = d.getElementsByTagName(t)[0];
       g.src = BASE_URL + "/packs/js/sdk.js";
@@ -168,17 +168,14 @@
             _client_ts: Date.now() //避免缓存
           };
 
-          // --- 关键修改：监听 chatwoot:ready 事件 ---
-          window.addEventListener('chatwoot:ready', function () {
-            // 1. 获取用户信息 (读取或写入)
-            // 准备用户信息 (逻辑与之前相同)
+          // --- 监听 chatwoot:ready 事件 ---
+          window.addEventListener('chatwoot:ready', async function () {
             let userId;
             let userName;
             let avatarUrl;
 
-            // loginUserId与identifierHash必须匹配, identifierHash需要请求后端获取
-            let loginUserId = localStorage.getItem('user_id');
-            let identifierHash = localStorage.getItem('chatwoot_ID_Hash');
+            let loginUserId = localStorage.getItem('user_id'); //!!!!!!!!!!!!!!!
+            let identifierHash = localStorage.getItem('chatwoot_identifier_Hash');
 
             if (loginUserId) {
               userId = loginUserId;
@@ -193,6 +190,22 @@
               localStorage.setItem('avatar_url', avatarUrl);
             }
 
+            // 实时向agent获取用CHATWOOT_HMAC_TOKEN签名userId的hash值
+            // 后续用该hash值和userId请求chatwoot,chatwoot就能用共有的CHATWOOT_HMAC_TOKEN验证hash值和userId是否匹配
+            // 从而防止身份篡改
+            if (!identifierHash && userId) {
+              try {
+                const res = await fetch(`/api/v1/chat/hash?identifier=${userId}`);
+                const json = await res.json();
+                if (json.code === 0) {
+                  identifierHash = json.data;
+                  localStorage.setItem('chatwoot_identifier_Hash', identifierHash);
+                }
+              } catch (error) {
+                console.error('获取 identifier_hash 失败:', error);
+              }
+            }
+
             // 2. 构造 setUser 对象
             const userConfig = {
               name: userName,
@@ -200,13 +213,12 @@
             };
 
             // ⚠️ 极其重要：
-            // identifier_hash 必须传且必须正确。
-            // 如果是随机生成的访客ID，通常不要传错误的 hash，否则会被拒绝连接。
+            // 如果后端生成了合法的 HMAC，则安全注入
             if (identifierHash) {
               userConfig.identifier_hash = identifierHash;
             }
 
-            // 3. 设置用户唯一标识 (找回历史记录的核心)
+            // 3. 设置用户唯一标识
             window.$chatwoot.setUser(userId, userConfig);
 
             // 4. 设置商品自定义属性

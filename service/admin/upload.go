@@ -36,7 +36,7 @@ func NewUploadService() UploadService {
 // UploadImage 处理图片上传逻辑
 func (s *uploadService) UploadImage(file *multipart.FileHeader) (string, error) {
 	if global.StorageService == nil {
-		return "", errors.New("Storage 服务未配置或初始化失败")
+		return "", errors.New("暂不支持图片上传, 请联系管理员")
 	}
 
 	// 1. 验证文件大小

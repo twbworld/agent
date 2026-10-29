@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/twbworld/agent/global"
+	"github.com/twbworld/agent/internal/mcp"
 	"github.com/twbworld/agent/model/config"
 )
 
@@ -15,15 +16,19 @@ import (
 // 如果提供了 mcpName，它只会刷新指定的 MCP 服务。
 // 这确保了代理对 MCP 能力的了解是最新的。
 func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string) error {
-	if global.MCPService == nil {
-		global.Log.Info("MCP服务未启用，跳过能力刷新任务")
-		return nil
-	}
-
 	mcpConfigs := global.Config().MCPServers
 	if len(mcpConfigs) == 0 {
 		global.Log.Info("未配置任何MCP服务，跳过能力刷新任务")
 		return nil
+	}
+
+	// 若启动时未能成功初始化，在此处进行惰性自愈初始化
+	if global.MCPService == nil {
+		client, err := mcp.NewClient(ctx, global.Log, mcpConfigs, global.Version, global.Config().ProjectName)
+		if err != nil {
+			return fmt.Errorf("延迟初始化MCP服务失败: %w", err)
+		}
+		global.MCPService = client
 	}
 
 	// 如果提供了mcpName且不为空，则只刷新指定的MCP

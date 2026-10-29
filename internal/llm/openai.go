@@ -24,21 +24,22 @@ type CtxKey string
 const DisableThinkingKey CtxKey = "disable_thinking"
 
 var (
+	ErrLLMDown           = errors.New("LLM服务异常或不可用")
 	ErrStopAuto          = errors.New("stop auto chat")
 	ErrMaxRoundsExceeded = errors.New("超出LLM最大调用次数")
 )
 
 type ChatRequest struct {
-	Size            enum.LLMSize
-	SystemPrompt    enum.SystemPrompt
-	Messages        []common.LLMMessage // 包含上下文历史以及当前最新问题/工具反馈
+	Role            enum.LLMRole // 指定模型角色以区分不同的任务槽位(Triage/Agent/Summary)
+	SystemPrompt    enum.Prompt
+	Messages        []common.LLMMessage // 包含上下文历史以及当前最新输入/工具反馈
 	Tools           []openai.Tool       // 可选：如果不为空，则启用原生 Tool Calling 工具调用
 	SchemaName      enum.SchemaName     // 可选：如果不为空，则启用 Structured Outputs(结构化输出)
 	Schema          any                 // 对应的 JSON Schema 定义
 	Strict          bool                // Structured Outputs 的严格模式开关(约束Response的`message.content`文本格式, 如json)
 	Temperature     *float32            // LLM热度
 	DisableThinking bool                // 是否在底层API关闭LLM思考过程(thinking模式)
-	MaxRounds       int                 //自动调用的最大轮数
+	MaxRounds       int                 // 自动调用的最大轮数
 }
 
 type Service interface {
@@ -47,26 +48,22 @@ type Service interface {
 }
 
 type client struct {
-	llmClients map[enum.LLMSize]*openai.Client
-	llmConfigs map[enum.LLMSize]*config.LLM
+	llmClients map[enum.LLMRole]*openai.Client
+	llmConfigs map[enum.LLMRole]*config.LLM
 }
 
-func NewClient(log *logrus.Logger, clients map[enum.LLMSize]*openai.Client, configs []config.LLM) Service {
-	configMap := make(map[enum.LLMSize]*config.LLM, len(configs))
-	for i := range configs {
-		configMap[enum.LLMSize(configs[i].Size)] = &configs[i]
-	}
+func NewClient(log *logrus.Logger, clients map[enum.LLMRole]*openai.Client, configs map[enum.LLMRole]*config.LLM) Service {
 	return &client{
 		llmClients: clients,
-		llmConfigs: configMap,
+		llmConfigs: configs,
 	}
 }
 
 func (c *client) Chat(ctx context.Context, req *ChatRequest) (*openai.ChatCompletionMessage, error) {
-	// 优化2：O(1) 哈希查找配置
-	llmConfig, ok := c.llmConfigs[req.Size]
+	// O(1) 哈希查找配置
+	llmConfig, ok := c.llmConfigs[req.Role]
 	if !ok {
-		// 容错：没找到对应Size，尝试取任意一个
+		// 容错：没找到对应Role，尝试取任意一个
 		for _, v := range c.llmConfigs {
 			llmConfig = v
 			break
@@ -107,7 +104,7 @@ func (c *client) Chat(ctx context.Context, req *ChatRequest) (*openai.ChatComple
 		openaiReq.Tools = req.Tools
 	}
 
-	if temp := cmp.Or(req.Temperature, llmConfig.Temperature); temp != nil && *temp != 0 {
+	if temp := cmp.Or(req.Temperature, llmConfig.Temperature); temp != nil && *temp > 0 {
 		openaiReq.Temperature = *temp
 	}
 	// 装载 Structured Outputs
@@ -138,14 +135,24 @@ func (c *client) Chat(ctx context.Context, req *ChatRequest) (*openai.ChatComple
 		}
 	}
 
-	llmClient, ok := c.llmClients[req.Size]
+	llmClient, ok := c.llmClients[req.Role]
 	if !ok {
-		return nil, errors.New("未找到指定大小的LLM实例")
+		// 容错：没找到客户端则回退任意可用实例
+		for _, v := range c.llmClients {
+			llmClient = v
+			break
+		}
+		if llmClient == nil {
+			return nil, errors.New("未找到指定角色的LLM实例")
+		}
 	}
 
 	resp, err := llmClient.CreateChatCompletion(ctx, openaiReq)
 	if err != nil {
-		return nil, err
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrLLMDown, err)
 	}
 	if len(resp.Choices) == 0 {
 		return nil, errors.New("LLM返回空结果")

@@ -149,4 +149,7 @@ go build -o agent main.go
 
 ## 🗺️ 发展规划 (Roadmap)
 
-- [ ] 引入 `cloudwego/eino`：使用 `openai.NewChatModel` 和 tool 组件替换底层 LLM 调用与工具定义，用 `ChatModelAgent` 替代当前 `ChatAuto` 循环，并将转人工终止逻辑通过 `ReturnDirectly` + 中间件承载。（`ChatModelAgent` / `ReturnDirectly` 为 eino 规划 API，以实际发布为准。）
+- [ ] 接入原生 AI 编排框架：引入Golang的高性能AI应用框架 `CloudWeGo/eino` 框架重构当前手写的 ReAct 控制循环，提升流式输出与复杂流程编排的可维护性。
+- [ ] 引入语义级知识冲突检测：在知识条目入库前增加基于向量的跨条目相似度校验与拦截机制，避免语义重叠的冲突规则引发检索歧义。
+- [ ] 构建闲时知识盲区挖掘：依托现有定时任务与小模型能力，在业务低峰期对未命中缓存或转人工的长尾对话进行聚类归纳，生成高频新问答草稿供人工审核入库，实现知识库的持续迭代。
+- [ ] 向完全无状态集群演进：当前精确词库快照与在途任务取消句柄仍驻留于单机内存，未来拟引入 Redis Pub/Sub 机制实现跨实例缓存同步与任务中断广播，以支持多副本弹性水平扩容。

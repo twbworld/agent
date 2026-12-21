@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 	"github.com/twbworld/agent/dao"
@@ -41,25 +40,21 @@ type KeywordService interface {
 type keywordService struct {
 	taskManager    *task.Manager
 	async          serviceCommon.AsyncService
-	questionTpl    prompt.ChatTemplate
+	prompts        llm.PromptManager
 	questionSchema *jsonschema.Schema
 	questionParser schema.MessageParser[common.GenerateQuestionResponse]
 }
 
 // NewKeywordService 创建 KeywordService 实例。
-func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService) KeywordService {
+func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService, prompts llm.PromptManager) KeywordService {
 	r := jsonschema.Reflector{
 		AllowAdditionalProperties: false,
 		DoNotReference:            true,
 	}
 	return &keywordService{
-		taskManager: tm,
-		async:       async,
-		questionTpl: prompt.FromMessages(
-			schema.FString,
-			schema.SystemMessage("{systemPrompt}"),
-			schema.UserMessage("{context}"),
-		),
+		taskManager:    tm,
+		async:          async,
+		prompts:        prompts,
 		questionSchema: r.Reflect(&common.GenerateQuestionResponse{}),
 		questionParser: schema.NewMessageJSONParser[common.GenerateQuestionResponse](&schema.MessageJSONParseConfig{
 			ParseFrom: schema.MessageParseFromContent,
@@ -230,19 +225,11 @@ func (s *keywordService) DeleteItem(ctx context.Context, itemID string) error {
 }
 
 func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.GenerateQuestionRequest) (*common.GenerateQuestionResponse, error) {
-	if global.LLMService == nil {
+	if global.LLMService == nil || s.prompts == nil {
 		return nil, errors.New("服务暂不可用, 请联系管理员")
 	}
 
-	systemPrompt := enum.PromptQuestionFromContent
-	if req.Type == "keyword" {
-		systemPrompt = enum.PromptQuestionFromKeyword
-	}
-
-	messages, err := s.questionTpl.Format(ctx, map[string]any{
-		"systemPrompt": string(systemPrompt),
-		"context":      req.Context,
-	})
+	messages, err := s.prompts.FormatQuestion(ctx, req.Type, req.Context)
 	if err != nil {
 		return nil, fmt.Errorf("格式化问题生成提示词失败: %w", err)
 	}

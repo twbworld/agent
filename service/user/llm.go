@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -47,22 +46,16 @@ type LLMService interface {
 
 type llmService struct {
 	alert        serviceCommon.AlertService
+	prompts      llm.PromptManager
 	localTools   []*schema.ToolInfo
-	triageTpl    prompt.ChatTemplate
 	triageParser schema.MessageParser[common.TriageResult]
 }
 
-func NewLLMService(alert serviceCommon.AlertService) LLMService {
+func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager) LLMService {
 	return &llmService{
 		alert:      alert,
+		prompts:    prompts,
 		localTools: getToolDefinitions(),
-		// 保持 System -> History -> User 的前缀顺序，最大化 KV Cache 命中率
-		triageTpl: prompt.FromMessages(
-			schema.GoTemplate,
-			schema.SystemMessage(string(enum.PromptTriage)),
-			schema.MessagesPlaceholder("history", true),
-			schema.UserMessage(triageUserTemplate),
-		),
 		triageParser: schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
 			ParseFrom: schema.MessageParseFromContent,
 		}),
@@ -73,29 +66,17 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 	if global.LLMService == nil {
 		return nil, fmt.Errorf("LLM客户端未初始化")
 	}
-
-	contextPrompt, err := s.buildContextPrompt(sender)
-	if err != nil {
-		global.Log.Warnf("[Triage] 构建上下文提示词失败: %v", err)
-		contextPrompt = ""
-	}
-
-	questions := make([]triageQuestion, 0, len(retrievedQuestions))
-	for i, q := range retrievedQuestions {
-		questions = append(questions, triageQuestion{Index: i + 1, Text: q})
-	}
-
-	vars := map[string]any{
-		"contextPrompt": contextPrompt,
-		"questions":     questions,
-		"content":       content,
-	}
-	if len(history) > 0 {
-		vars["history"] = toSchemaMessages(history)
+	if s.prompts == nil {
+		return nil, errors.New("Prompt服务未初始化")
 	}
 
 	// 按 Context(键已排序) -> RAG问题 -> 用户输入 的确定性顺序格式化提示词
-	messages, err := s.triageTpl.Format(ctx, vars)
+	messages, err := s.prompts.FormatTriage(ctx, llm.TriagePromptInput{
+		Content:            content,
+		History:            toSchemaMessages(history),
+		RetrievedQuestions: retrievedQuestions,
+		Sender:             sender,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("格式化分诊台提示词失败: %w", err)
 	}
@@ -373,8 +354,14 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	if global.LLMService == nil {
 		return nil, nil, fmt.Errorf("LLM客户端未初始化")
 	}
+	if s.prompts == nil {
+		return nil, nil, errors.New("Prompt服务未初始化")
+	}
+	if req == nil {
+		return nil, nil, errors.New("请求参数不能为空")
+	}
 
-	if req != nil && req.Conversation.ID != 0 {
+	if req.Conversation.ID != 0 {
 		ctx = WithConversationID(ctx, req.Conversation.ID)
 	}
 
@@ -384,14 +371,19 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	tools = append(tools, mcpTools...)
 	tools = append(tools, s.localTools...)
 
-	userPrompt := s.buildAgentUserPrompt(req.Content, referenceDocs, sender)
 	maxRounds := int(*global.Config().Ai.MaxReActRounds)
 
 	// 能够确保后续工具调用的 N 个回合之间始终保持绝对连贯且越来越长的 KV 前缀，实现 100% 缓存命中。
-	messages := make([]*schema.Message, 0, len(history)+2+maxRounds*2)
-	messages = append(messages, schema.SystemMessage(string(enum.PromptAgent)))
-	messages = append(messages, toSchemaMessages(history)...)
-	messages = append(messages, schema.UserMessage(userPrompt))
+	messages, err := s.prompts.FormatAgent(ctx, llm.AgentPromptInput{
+		Content:       req.Content,
+		History:       toSchemaMessages(history),
+		ReferenceDocs: toReferenceDocs(referenceDocs),
+		Sender:        sender,
+		Location:      global.Tz,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("格式化Agent提示词失败: %w", err)
+	}
 
 	chatReq := &llm.ChatRequest{
 		Role:      enum.LLMRoleAgent,
@@ -403,6 +395,10 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	var isTransfer bool
 	var transferReason enum.TransferToHuman
 
+	userPrompt := ""
+	if len(messages) > 0 {
+		userPrompt = messages[len(messages)-1].Content
+	}
 	global.Log.Debugf("ReAct==========提示词: %s 工具个数: %d", userPrompt, len(tools))
 
 	// 利用底层的 ChatAuto 处理自动化 ReAct
@@ -463,6 +459,20 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		TransferToHuman: false,
 		Reply:           finalReply,
 	}, intermediateMsgs, nil
+}
+
+func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
+	if len(docs) == 0 {
+		return nil
+	}
+	res := make([]llm.ReferenceDoc, len(docs))
+	for i, doc := range docs {
+		res[i] = llm.ReferenceDoc{
+			Question: doc.Question,
+			Answer:   doc.Answer,
+		}
+	}
+	return res
 }
 
 // ensureSafeArguments 检查并注入必要的安全参数，拦截敏感操作，并执行防注入参数覆盖

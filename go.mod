@@ -7,6 +7,7 @@ require (
 	github.com/amikos-tech/chroma-go v0.4.1
 	github.com/cloudwego/eino v0.9.24
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
+	github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp v0.1.1
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/gin-contrib/cors v1.7.9

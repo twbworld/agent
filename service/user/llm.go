@@ -3,17 +3,11 @@ package user
 import (
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
-	"time"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
@@ -32,15 +26,15 @@ type LLMService interface {
 type llmService struct {
 	alert        serviceCommon.AlertService
 	prompts      llm.PromptManager
-	localTools   []*schema.ToolInfo
+	tools        ToolManager
 	triageParser schema.MessageParser[common.TriageResult]
 }
 
-func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager) LLMService {
+func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, tools ToolManager) LLMService {
 	return &llmService{
-		alert:      alert,
-		prompts:    prompts,
-		localTools: getToolDefinitions(),
+		alert:   alert,
+		prompts: prompts,
+		tools:   tools,
 		triageParser: schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
 			ParseFrom: schema.MessageParseFromContent,
 		}),
@@ -135,124 +129,15 @@ func buildTriageSchema(questionCount int) *jsonschema.Schema {
 	return s
 }
 
-type mappedTool struct {
-	ClientName string
-	ToolName   string
-	Def        mcp.Tool
-}
-
-// buildMCPTools 获取并装配 MCP 工具定义为 Eino ToolInfo 格式，按字母排序以最大化 KV Cache 命中率
-func (s *llmService) buildMCPTools() ([]*schema.ToolInfo, map[string]mappedTool) {
-	if global.MCPService == nil {
-		return nil, nil
-	}
-
-	toolMapByClient := global.MCPService.GetAvailableToolsWithClient()
-
-	// 提取 Key 并排序，保证顺序绝对一致，最大化命中 KV Cache
-	clientNames := make([]string, 0, len(toolMapByClient))
-	for cName := range toolMapByClient {
-		clientNames = append(clientNames, cName)
-	}
-	slices.Sort(clientNames)
-
-	mcpToolsMap := make(map[string]mappedTool)
-	var tools []*schema.ToolInfo
-
-	for _, clientName := range clientNames {
-		clientTools := toolMapByClient[clientName]
-		// 对客户端内的工具名也进行排序
-		slices.SortFunc(clientTools, func(a, b mcp.Tool) int {
-			return cmp.Compare(a.Name, b.Name)
-		})
-
-		for _, tool := range clientTools {
-			// 优先使用原生工具名，若存在冲突则追加客户端前缀(并过滤连字符)，最大化确保 LLM 的意图识别率
-			safeName := tool.Name
-			if _, exists := mcpToolsMap[safeName]; exists {
-				safeName = fmt.Sprintf("%s_%s", strings.ReplaceAll(clientName, "-", "_"), tool.Name)
-			}
-
-			mcpToolsMap[safeName] = mappedTool{ClientName: clientName, ToolName: tool.Name, Def: tool}
-
-			var params *schema.ParamsOneOf
-			if tool.InputSchema != nil {
-				if b, err := json.Marshal(tool.InputSchema, json.Deterministic(true)); err == nil {
-					js := new(jsonschema.Schema)
-					if err := json.Unmarshal(b, js); err == nil {
-						params = schema.NewParamsOneOfByJSONSchema(js)
-					} else {
-						global.Log.Warnf("[buildMCPTools] 反序列化工具 %s 参数 Schema 失败: %v", safeName, err)
-					}
-				} else {
-					global.Log.Warnf("[buildMCPTools] 序列化工具 %s 参数 Schema 失败: %v", safeName, err)
-				}
-			}
-			if params == nil {
-				params = schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{})
-			}
-
-			tools = append(tools, &schema.ToolInfo{
-				Name:        safeName,
-				Desc:        tool.Description,
-				ParamsOneOf: params,
-			})
-		}
-	}
-	return tools, mcpToolsMap
-}
-
-// executeSingleTool 执行单个工具调用（含参数安全注入、MCP 调用、数据归属校验及长度截断）
-func (s *llmService) executeSingleTool(ctx context.Context, toolName, arguments string, mcpToolsMap map[string]mappedTool, sender common.Sender) string {
-	var resultStr string
-	if meta, ok := mcpToolsMap[toolName]; ok {
-		if global.MCPService == nil {
-			return "执行失败: MCP服务未启用或处于离线状态"
-		}
-
-		safeArgs, shouldExecute, rejectReason := s.ensureSafeArguments(arguments, meta.Def, sender)
-		if !shouldExecute {
-			resultStr = rejectReason
-		} else {
-			rawResult, mcpErr := global.MCPService.ExecuteTool(ctx, meta.ClientName, meta.ToolName, safeArgs)
-			if mcpErr != nil {
-				resultStr = fmt.Errorf("[%s]%w", toolName, mcpErr).Error()
-			} else if !s.verifyToolResultOwnership(rawResult, sender) {
-				currentUserID := ""
-				if sender.Identifier != nil {
-					currentUserID = *sender.Identifier
-				}
-
-				// 数据越权与伪造篡改拦截，单用户10分钟防抖
-				alertMsg := fmt.Sprintf("🚨 安全拦截: 拒绝访问。检测到数据归属与当前用户(%s)不一致，工具: %s", currentUserID, toolName)
-				s.alert.SendAlert(ctx, "mcp_tamper_"+currentUserID, alertMsg, 10*time.Minute)
-
-				resultStr = fmt.Sprintf("安全拦截: 拒绝访问。数据归属与当前用户(%s)不一致。", currentUserID)
-			} else {
-				resultStr = rawResult
-			}
-		}
-	} else if res, err := executeTool(ctx, toolName, arguments); err == nil {
-		resultStr = res
-	} else {
-		resultStr = fmt.Sprintf("[%s]执行失败: %v", toolName, err)
-	}
-
-	const maxToolResultLength = 4096
-	runes := []rune(resultStr)
-	if len(runes) > maxToolResultLength {
-		resultStr = string(runes[:maxToolResultLength]) + "...(内容过长已截断)"
-	}
-
-	return resultStr
-}
-
 func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LLMMessage, sender common.Sender) (*common.LLMComplexResponse, []common.LLMMessage, error) {
 	if global.LLMService == nil {
 		return nil, nil, fmt.Errorf("LLM客户端未初始化")
 	}
 	if s.prompts == nil {
 		return nil, nil, errors.New("Prompt服务未初始化")
+	}
+	if s.tools == nil {
+		return nil, nil, errors.New("ToolManager未初始化")
 	}
 	if req == nil {
 		return nil, nil, errors.New("请求参数不能为空")
@@ -261,12 +146,13 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	if req.Conversation.ID != 0 {
 		ctx = WithConversationID(ctx, req.Conversation.ID)
 	}
+	ctx, transferSignal := WithTransferSignal(ctx)
 
-	// 装配 MCP 工具与本地内置工具
-	mcpTools, mcpToolsMap := s.buildMCPTools()
-	tools := make([]*schema.ToolInfo, 0, len(mcpTools)+len(s.localTools))
-	tools = append(tools, mcpTools...)
-	tools = append(tools, s.localTools...)
+	tools, err := s.tools.BuildAgentTools(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("装配工具列表失败: %w", err)
+	}
+	tnCfg := s.tools.BuildToolsNodeConfig(ctx, tools, sender)
 
 	maxRounds := int(*global.Config().Ai.MaxReActRounds)
 
@@ -283,34 +169,19 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	}
 
 	chatReq := &llm.ChatRequest{
-		Role:      enum.LLMRoleAgent,
-		Messages:  messages,
-		Tools:     tools,
-		MaxRounds: maxRounds,
+		Role:            enum.LLMRoleAgent,
+		Messages:        messages,
+		Tools:           tools,
+		ToolsNodeConfig: &tnCfg,
+		MaxRounds:       maxRounds,
+		ShouldStop: func(_ context.Context, _ []*schema.Message) bool {
+			return transferSignal.IsTriggered()
+		},
 	}
 
-	var isTransfer bool
-	var transferReason enum.TransferToHuman
-
-	// 利用底层的 ChatAuto 处理自动化 ReAct
-	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq, func(tCtx context.Context, toolName, arguments string) (string, error) {
-		global.Log.Debugf("LLM调用[%s]工具==========参数: %s", toolName, arguments)
-
-		// 拦截转人工操作，发送终止循环指令
-		if toolName == string(enum.ToolTransferToHuman) {
-			isTransfer = true
-			var args common.ToolArgsTransfer
-			transferReason = enum.TransferToHuman5
-			if e := json.Unmarshal([]byte(arguments), &args); e == nil && args.Reason != "" {
-				transferReason = enum.TransferToHuman(args.Reason)
-			}
-			return "", llm.ErrStopAuto
-		}
-
-		return s.executeSingleTool(tCtx, toolName, arguments, mcpToolsMap, sender), nil
-	})
-
+	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq)
 	originalLen := len(messages)
+	intermediates := toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):])
 
 	// 处理兜底强制退出
 	if errors.Is(err, llm.ErrMaxRoundsExceeded) {
@@ -318,16 +189,16 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
 			TransferReason:  enum.TransferToHuman5,
-		}, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), nil
+		}, intermediates, nil
 	} else if err != nil {
-		return nil, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), fmt.Errorf("调用LLM失败: %w", err)
+		return nil, intermediates, fmt.Errorf("调用LLM失败: %w", err)
 	}
 
-	if isTransfer {
+	if transferSignal.IsTriggered() {
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
-			TransferReason:  transferReason,
-		}, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), nil
+			TransferReason:  transferSignal.Reason(),
+		}, intermediates, nil
 	}
 
 	// 提取最终回复并剥离末尾助手消息，避免与 chat.go 追加逻辑重复写入历史
@@ -364,94 +235,6 @@ func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
 		}
 	}
 	return res
-}
-
-// ensureSafeArguments 检查并注入必要的安全参数，拦截敏感操作，并执行防注入参数覆盖
-func (s *llmService) ensureSafeArguments(args string, toolDef mcp.Tool, sender common.Sender) (jsontext.Value, bool, string) {
-	var argMap map[string]any
-	if err := json.Unmarshal([]byte(args), &argMap); err != nil {
-		if argMap == nil {
-			argMap = make(map[string]any)
-		}
-	}
-
-	var schemaMap map[string]any
-	if b, err := json.Marshal(toolDef.InputSchema); err == nil {
-		_ = json.Unmarshal(b, &schemaMap)
-	}
-
-	props, ok := schemaMap["properties"].(map[string]any)
-	if !ok {
-		return jsontext.Value(args), true, ""
-	}
-
-	// 定义可能存在的用户标识敏感字段，抹平不同 MCP 工具的命名差异
-	userIdentifierFields := []string{"user_id", "userId", "uid"}
-	var targetFields []string
-
-	for _, field := range userIdentifierFields {
-		if _, exists := props[field]; exists {
-			targetFields = append(targetFields, field)
-		}
-	}
-
-	// 如果工具定义中包含敏感字段，必须执行强管控
-	if len(targetFields) > 0 {
-		var safeUserID string
-		if sender.Identifier != nil {
-			safeUserID = *sender.Identifier
-		}
-
-		// 1. 无合法身份标识，直接拒绝执行
-		if safeUserID == "" {
-			global.Log.Warnf("[ensureSafeArguments] 拦截匿名用户调用敏感工具: %s", toolDef.Name)
-			return nil, false, "执行失败: 当前用户未登录(无身份标识)，无法执行涉及用户数据的操作。"
-		}
-
-		// 2. 防注入重构：无条件清除 LLM 生成的伪造字段，强制回填 HMAC 验签后的受信任身份
-		for _, field := range targetFields {
-			argMap[field] = safeUserID
-		}
-
-		if newArgs, err := json.Marshal(argMap); err == nil {
-			return newArgs, true, ""
-		}
-	}
-
-	return jsontext.Value(args), true, ""
-}
-
-// verifyToolResultOwnership 检查工具返回的数据是否属于当前用户
-func (s *llmService) verifyToolResultOwnership(rawResult string, sender common.Sender) bool {
-	// 尝试解析JSON结果
-	var resultData map[string]any
-	if json.Unmarshal([]byte(rawResult), &resultData) != nil {
-		// 非JSON结果，默认安全(或无法判断归属)，放行
-		return true
-	}
-
-	// 提取数据中的用户ID
-	var dataUserID string
-	if v, ok := resultData[common.MCPArgUserId]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
-	} else if v, ok := resultData["userId"]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
-	} else if v, ok := resultData["uid"]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
-	}
-
-	// 如果数据中没有包含用户ID，则认为不涉及敏感归属，放行
-	if dataUserID == "" {
-		return true
-	}
-
-	// 比较当前用户ID
-	currentUserID := ""
-	if sender.Identifier != nil {
-		currentUserID = *sender.Identifier
-	}
-
-	return dataUserID == currentUserID
 }
 
 func toSchemaMessages(msgs []common.LLMMessage) []*schema.Message {

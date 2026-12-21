@@ -1,130 +1,68 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
+	"github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp/session"
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 	"github.com/sashabaranov/go-openai"
 	"github.com/sirupsen/logrus"
 	"github.com/twbworld/agent/model/config"
 )
 
-// Service 定义了与MCP服务交互的接口
+// Service 定义了与 MCP 服务交互及生命周期管理的接口
 type Service interface {
-	// Close 关闭所有MCP会话
+	// Close 关闭所有 MCP 会话并释放资源
 	Close() error
-	// GetAvailableTools 返回所有已连接的MCP服务提供的工具列表
-	GetAvailableTools() []mcp.Tool
-	// GetAvailableToolsWithClient 返回按客户端名称分组的工具列表
-	GetAvailableToolsWithClient() map[string][]mcp.Tool
-	// GetToolDescriptions 返回一个从工具全名到其描述的映射
+	// GetTools 返回所有已连接 MCP 服务提供的 Eino 标准工具列表（确定性排序）
+	GetTools(ctx context.Context) ([]tool.BaseTool, error)
+	// GetToolDescriptions 返回从工具全名到其描述的映射
 	GetToolDescriptions() map[string]string
-	// ExecuteTool 解析并执行来自LLM的工具调用请求
-	ExecuteTool(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error)
-	// AddOrUpdateClient 添加或更新一个MCP客户端配置，并执行一次性连接以发现工具
+	// ExecuteTool 直接执行指定客户端的工具（供 Dashboard 等后端调用）
+	ExecuteTool(ctx context.Context, clientName, toolName string, arguments jsontext.Value) (string, error)
+	// AddOrUpdateClient 添加或更新 MCP 客户端会话并刷新其工具集
 	AddOrUpdateClient(ctx context.Context, name string, cfg config.MCP) error
-	// RemoveClient 移除一个MCP客户端
+	// RemoveClient 移除并关闭指定 MCP 客户端
 	RemoveClient(name string) error
 }
 
-// client 是 Service 接口的实现
+type clientEntry struct {
+	config  config.MCP
+	session interface{ Close() error }
+	tools   []*mcpToolAdapter
+	byName  map[string]*mcpToolAdapter
+}
+
 type client struct {
-	log         *logrus.Logger
-	clients     map[string]*mcp.Client
-	configs     map[string]config.MCP
-	tools       map[string]map[string]mcp.Tool // 按客户端和服务名称存储工具，便于快速查找
-	mu          sync.RWMutex
-	appVersion  string
-	projectName string
+	log     *logrus.Logger
+	entries map[string]*clientEntry
+	mu      sync.RWMutex
+	baseCtx context.Context
+	cancel  context.CancelFunc
 }
 
-// transportWithAuth 是一个自定义的 http.RoundTripper，用于在每个请求中添加认证头
-type transportWithAuth struct {
-	http.RoundTripper
-	token string
-}
-
-func (t *transportWithAuth) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 克隆请求以避免并发问题
-	req2 := req.Clone(req.Context())
-	req2.Header.Set("Authorization", "Bearer "+t.token)
-	return t.RoundTripper.RoundTrip(req2)
-}
-
-// toolCallMetricsMiddleware 统一监控并记录 tools/call 的耗时、错误与大小
-func (c *client) toolCallMetricsMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
-	const slowThreshold = 3 * time.Second
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method != "tools/call" {
-			return next(ctx, method, req)
-		}
-
-		toolName := "unknown"
-		if req != nil {
-			if params, ok := req.GetParams().(*mcp.CallToolParams); ok && params != nil {
-				toolName = params.Name
-			} else if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
-				toolName = callReq.Params.Name
-			}
-		}
-
-		start := time.Now()
-		res, err := next(ctx, method, req)
-		elapsed := time.Since(start)
-
-		if err != nil {
-			c.log.WithError(err).Warnf("[MCP指标] 工具 [%s] 传输失败, 耗时: %v", toolName, elapsed)
-			return res, err
-		}
-
-		var size int
-		var isError bool
-		if callRes, ok := res.(*mcp.CallToolResult); ok {
-			isError = callRes.IsError
-			// 优先计算 StructuredContent 字节数，回退计算 TextContent
-			if callRes.StructuredContent != nil {
-				if b, e := json.Marshal(callRes.StructuredContent); e == nil {
-					size = len(b)
-				}
-			} else {
-				for _, content := range callRes.Content {
-					if text, ok := content.(*mcp.TextContent); ok {
-						size += len(text.Text)
-					}
-				}
-			}
-		}
-
-		if isError {
-			c.log.Warnf("[MCP指标] 工具 [%s] 响应业务错误, 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
-		} else if elapsed > slowThreshold {
-			c.log.Warnf("[MCP指标] 工具 [%s] 调用耗时过长(慢调用), 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
-		} else {
-			c.log.Debugf("[MCP指标] 工具 [%s] 调用完成, 耗时: %v, 返回大小: %d bytes", toolName, elapsed, size)
-		}
-
-		return res, nil
-	}
-}
-
-// NewClient 创建并初始化一个新的MCP服务客户端
-func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP, appVersion, projectName string) (Service, error) {
+// NewClient 创建并初始化一个新的 MCP 服务客户端
+func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP, _, _ string) (Service, error) {
+	baseCtx, cancel := context.WithCancel(context.Background())
 	c := &client{
-		log:         log,
-		clients:     make(map[string]*mcp.Client),
-		configs:     make(map[string]config.MCP),
-		tools:       make(map[string]map[string]mcp.Tool),
-		appVersion:  appVersion,
-		projectName: projectName,
+		log:     log,
+		entries: make(map[string]*clientEntry, len(mcpConfigs)),
+		baseCtx: baseCtx,
+		cancel:  cancel,
 	}
 
 	if len(mcpConfigs) == 0 {
@@ -147,304 +85,376 @@ func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]co
 }
 
 func (c *client) AddOrUpdateClient(ctx context.Context, name string, cfg config.MCP) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	var headers map[string]string
+	if cfg.Auth != "" {
+		headers = map[string]string{"Authorization": "Bearer " + cfg.Auth}
+	}
 
-	// 1. 初始化客户端并挂载中间件 (Client 侧 tools/call 出站请求必须注册至 SendingMiddleware)
-	mcpClient := mcp.NewClient(&mcp.Implementation{Name: c.projectName, Version: c.appVersion}, nil)
-	mcpClient.AddSendingMiddleware(c.toolCallMetricsMiddleware)
-	mcpClient.AddReceivingMiddleware(c.toolCallMetricsMiddleware)
-
-	c.clients[name] = mcpClient
-	c.configs[name] = cfg
-
-	// 2. 为一次性工具发现配置无状态 Streamable HTTP Transport
-	httpClient := &http.Client{
-		Transport: &transportWithAuth{
-			RoundTripper: http.DefaultTransport,
-			token:        cfg.Auth,
+	// 网络连接与工具发现放在锁外执行，避免阻塞并发的工具调用
+	sess, err := session.Connect(c.baseCtx, session.ServerConfig{
+		Name: name,
+		Transport: session.TransportConfig{
+			Type:       session.TransportStreamableHTTP,
+			URL:        cfg.Url,
+			Headers:    headers,
+			HTTPClient: &http.Client{Timeout: 60 * time.Second},
 		},
-	}
-	transport := &mcp.StreamableClientTransport{
-		Endpoint:             cfg.Url,
-		HTTPClient:           httpClient,
-		DisableStandaloneSSE: true, // MCP2.0 2026-07-28规范无状态模式，跳过独立SSE流
-		MaxRetries:           -1,   // MCP2.0 2026-07-28规范无状态模式：禁用重试
-	}
-
-	// 使用带超时的上下文执行一次性连接
-	connCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	session, err := c.clients[name].Connect(connCtx, transport, nil)
+	})
 	if err != nil {
-		delete(c.tools, name) // 确保没有旧的工具信息
+		c.dropEntry(name)
 		return fmt.Errorf("连接失败: %w", err)
 	}
-	defer session.Close()
 
-	loadedTools := make(map[string]mcp.Tool)
-	for tool, err := range session.Tools(connCtx, nil) {
-		if err != nil {
-			delete(c.tools, name)
-			return fmt.Errorf("获取工具列表出错: %w", err)
-		}
-		loadedTools[tool.Name] = *tool
+	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	rawTools, err := officialmcp.GetTools(listCtx, &officialmcp.Config{
+		Cli:           sess,
+		ServerName:    name,
+		ListToolsMode: officialmcp.ListToolsAllPages,
+	})
+	if err != nil {
+		_ = sess.Close()
+		c.dropEntry(name)
+		return fmt.Errorf("获取工具列表出错: %w", err)
 	}
 
-	c.tools[name] = loadedTools
-	c.log.Infof("成功为MCP服务 '%s' 发现 %d 个工具", name, len(loadedTools))
+	adapters := make([]*mcpToolAdapter, 0, len(rawTools))
+	byName := make(map[string]*mcpToolAdapter, len(rawTools))
+	for _, bt := range rawTools {
+		invokable, ok := bt.(tool.InvokableTool)
+		if !ok {
+			continue
+		}
+		info, infoErr := bt.Info(listCtx)
+		if infoErr != nil || info == nil {
+			_ = sess.Close()
+			c.dropEntry(name)
+			return fmt.Errorf("读取工具元数据失败: %w", infoErr)
+		}
+
+		var jsSchema *jsonschema.Schema
+		if info.ParamsOneOf != nil {
+			if js, jsErr := info.ParamsOneOf.ToJSONSchema(); jsErr == nil {
+				jsSchema = js
+			}
+		}
+
+		adapter := &mcpToolAdapter{
+			clientName:  name,
+			tool:        invokable,
+			info:        info,
+			inputSchema: jsSchema,
+			log:         c.log,
+		}
+		adapters = append(adapters, adapter)
+		byName[info.Name] = adapter
+	}
+
+	// 按工具名确定性排序，保证上游组装顺序稳定以命中 KV Cache
+	slices.SortFunc(adapters, func(a, b *mcpToolAdapter) int {
+		return cmp.Compare(a.info.Name, b.info.Name)
+	})
+
+	c.mu.Lock()
+	oldEntry := c.entries[name]
+	c.entries[name] = &clientEntry{
+		config:  cfg,
+		session: sess,
+		tools:   adapters,
+		byName:  byName,
+	}
+	c.mu.Unlock()
+
+	if oldEntry != nil && oldEntry.session != nil {
+		_ = oldEntry.session.Close()
+	}
+
+	c.log.Infof("成功为MCP服务 '%s' 发现 %d 个工具", name, len(adapters))
 	return nil
 }
 
-func (c *client) RemoveClient(name string) error {
+func (c *client) dropEntry(name string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.clients, name)
-	delete(c.configs, name)
-	delete(c.tools, name)
+	oldEntry, ok := c.entries[name]
+	if ok {
+		delete(c.entries, name)
+	}
+	c.mu.Unlock()
+
+	if ok && oldEntry.session != nil {
+		_ = oldEntry.session.Close()
+	}
+}
+
+func (c *client) RemoveClient(name string) error {
+	c.dropEntry(name)
 	c.log.Infof("已移除MCP客户端: %s", name)
 	return nil
 }
 
-// removeClientUnderLock 是一个内部函数，在持有锁的情况下移除客户端
-func (c *client) removeClientUnderLock(name string) {
-	delete(c.clients, name)
-	delete(c.configs, name)
-	delete(c.tools, name)
-}
-
 func (c *client) Close() error {
+	c.cancel()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for name := range c.clients {
-		c.removeClientUnderLock(name)
+	entries := make([]*clientEntry, 0, len(c.entries))
+	for name, entry := range c.entries {
+		entries = append(entries, entry)
+		delete(c.entries, name)
 	}
-	return nil
-}
+	c.mu.Unlock()
 
-func (c *client) GetAvailableTools() []mcp.Tool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var allTools []mcp.Tool
-	for _, clientTools := range c.tools {
-		for _, tool := range clientTools {
-			allTools = append(allTools, tool)
+	var errs []error
+	for _, entry := range entries {
+		if entry.session != nil {
+			if err := entry.session.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return allTools
+	return errors.Join(errs...)
 }
 
-func (c *client) GetAvailableToolsWithClient() map[string][]mcp.Tool {
+func (c *client) GetTools(_ context.Context) ([]tool.BaseTool, error) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	// 返回一个副本以保证并发安全
-	toolsCopy := make(map[string][]mcp.Tool, len(c.tools))
-	for clientName, tools := range c.tools {
-		clientToolsList := make([]mcp.Tool, 0, len(tools))
-		for _, tool := range tools {
-			clientToolsList = append(clientToolsList, tool)
-		}
-		toolsCopy[clientName] = clientToolsList
+	clientNames := make([]string, 0, len(c.entries))
+	snapshot := make(map[string][]*mcpToolAdapter, len(c.entries))
+	total := 0
+	for name, entry := range c.entries {
+		clientNames = append(clientNames, name)
+		snapshot[name] = entry.tools
+		total += len(entry.tools)
 	}
-	return toolsCopy
+	c.mu.RUnlock()
+
+	slices.Sort(clientNames)
+
+	tools := make([]tool.BaseTool, 0, total)
+	seen := make(map[string]struct{}, total)
+
+	for _, clientName := range clientNames {
+		for _, adapter := range snapshot[clientName] {
+			safeName := adapter.info.Name
+			if _, exists := seen[safeName]; exists {
+				safeName = fmt.Sprintf("%s_%s", strings.ReplaceAll(clientName, "-", "_"), adapter.info.Name)
+			}
+			seen[safeName] = struct{}{}
+
+			if safeName == adapter.info.Name {
+				tools = append(tools, adapter)
+				continue
+			}
+
+			// 仅在跨客户端同名冲突时克隆 ToolInfo 覆写名称，避免并发修改共享元数据
+			infoCopy := *adapter.info
+			infoCopy.Name = safeName
+			tools = append(tools, &mcpToolAdapter{
+				clientName:  adapter.clientName,
+				tool:        adapter.tool,
+				info:        &infoCopy,
+				inputSchema: adapter.inputSchema,
+				log:         adapter.log,
+			})
+		}
+	}
+	return tools, nil
 }
 
 func (c *client) GetToolDescriptions() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+
 	descriptions := make(map[string]string)
-	for clientName, clientTools := range c.tools {
-		for toolName, tool := range clientTools {
-			fullName := fmt.Sprintf("%s.%s", clientName, toolName)
-			descriptions[fullName] = tool.Description
+	for clientName, entry := range c.entries {
+		for toolName, adapter := range entry.byName {
+			descriptions[fmt.Sprintf("%s.%s", clientName, toolName)] = adapter.info.Desc
 		}
 	}
 	return descriptions
 }
 
-// coerceArguments 尝试根据工具的 schema 转换参数类型。
-// 例如，如果 schema 要求一个整数，它会将字符串 "123" 转换为数字 123。
-func (c *client) coerceArguments(arguments jsontext.Value, schema *jsonschema.Schema) (jsontext.Value, error) {
-	if len(arguments) == 0 || string(arguments) == "null" {
+func (c *client) ExecuteTool(ctx context.Context, clientName, toolName string, arguments jsontext.Value) (string, error) {
+	c.mu.RLock()
+	entry, ok := c.entries[clientName]
+	var adapter *mcpToolAdapter
+	var toolOk bool
+	if ok {
+		adapter, toolOk = entry.byName[toolName]
+	}
+	c.mu.RUnlock()
+
+	if !ok {
+		return "", fmt.Errorf("未找到名为 '%s' 的MCP客户端配置", clientName)
+	}
+	if !toolOk {
+		return "", fmt.Errorf("未找到MCP工具 '%s.%s'", clientName, toolName)
+	}
+
+	return adapter.InvokableRun(ctx, string(arguments))
+}
+
+// mcpToolAdapter 将 officialmcp 工具适配为统一规范的 Eino InvokableTool
+type mcpToolAdapter struct {
+	clientName  string
+	tool        tool.InvokableTool
+	info        *schema.ToolInfo
+	inputSchema *jsonschema.Schema
+	log         *logrus.Logger
+}
+
+func (a *mcpToolAdapter) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return a.info, nil
+}
+
+func (a *mcpToolAdapter) InvokableRun(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
+	args := cmp.Or(strings.TrimSpace(argumentsInJSON), "{}")
+	if coerced, err := coerceArguments(args, a.inputSchema); err != nil {
+		a.log.Warnf("MCP工具 '%s' 的参数类型转换失败: %v。将尝试使用原始参数。", a.info.Name, err)
+	} else {
+		args = coerced
+	}
+
+	const slowThreshold = 3 * time.Second
+	start := time.Now()
+	raw, err := a.tool.InvokableRun(ctx, args, opts...)
+	elapsed := time.Since(start)
+	if err != nil {
+		a.log.WithError(err).Warnf("[MCP指标] 工具 [%s.%s] 调用失败, 耗时: %v", a.clientName, a.info.Name, elapsed)
+		return "", fmt.Errorf("[调用工具错误]%w", err)
+	}
+
+	result, err := unwrapCallToolResult(raw)
+	if err != nil {
+		a.log.Warnf("[MCP指标] 工具 [%s.%s] 响应业务错误, 耗时: %v, error: %v", a.clientName, a.info.Name, elapsed, err)
+		return "", err
+	}
+
+	if elapsed > slowThreshold {
+		a.log.Warnf("[MCP指标] 工具 [%s.%s] 调用耗时过长(慢调用), 耗时: %v, 返回大小: %d bytes", a.clientName, a.info.Name, elapsed, len(result))
+	} else {
+		a.log.Debugf("[MCP指标] 工具 [%s.%s] 调用完成, 耗时: %v, 返回大小: %d bytes", a.clientName, a.info.Name, elapsed, len(result))
+	}
+	return result, nil
+}
+
+// coerceArguments 依据 ToolInfo JSON Schema 将 LLM 误传的字符串数值/布尔转为目标基本类型
+func coerceArguments(arguments string, jsSchema *jsonschema.Schema) (string, error) {
+	if arguments == "" || arguments == "null" || jsSchema == nil || jsSchema.Properties == nil {
 		return arguments, nil
 	}
 
 	var argsMap map[string]any
-	if err := json.Unmarshal(arguments, &argsMap); err != nil {
-		return nil, fmt.Errorf("无法将参数解码为map: %w", err)
+	if err := json.Unmarshal([]byte(arguments), &argsMap); err != nil {
+		return "", fmt.Errorf("无法将参数解码为map: %w", err)
+	}
+	if len(argsMap) == 0 {
+		return arguments, nil
 	}
 
-	if schema.Properties == nil {
-		return arguments, nil // 没有属性可供校验
-	}
-
+	changed := false
 	for key, value := range argsMap {
-		propSchema, ok := schema.Properties[key]
-		if !ok {
-			continue // 此属性没有对应的 schema
-		}
-
-		// go-sdk 中的 jsonschema.Schema 使用单个 `Type` 字段
-		expectedType := propSchema.Type
-		if expectedType == "" {
+		propSchema, ok := jsSchema.Properties.Get(key)
+		if !ok || propSchema == nil || propSchema.Type == "" {
 			continue
 		}
-
-		// 只处理从 string 到其他基本类型的转换，这是 LLM 最常见的错误
-		if valStr, ok := value.(string); ok {
-			switch expectedType {
-			case "integer":
-				if intVal, err := strconv.ParseInt(valStr, 10, 64); err == nil {
-					argsMap[key] = intVal
-				}
-			case "number":
-				if floatVal, err := strconv.ParseFloat(valStr, 64); err == nil {
-					argsMap[key] = floatVal
-				}
-			case "boolean":
-				if boolVal, err := strconv.ParseBool(valStr); err == nil {
-					argsMap[key] = boolVal
-				}
+		valStr, ok := value.(string)
+		if !ok {
+			continue
+		}
+		switch propSchema.Type {
+		case "integer":
+			if intVal, err := strconv.ParseInt(valStr, 10, 64); err == nil {
+				argsMap[key] = intVal
+				changed = true
+			}
+		case "number":
+			if floatVal, err := strconv.ParseFloat(valStr, 64); err == nil {
+				argsMap[key] = floatVal
+				changed = true
+			}
+		case "boolean":
+			if boolVal, err := strconv.ParseBool(valStr); err == nil {
+				argsMap[key] = boolVal
+				changed = true
 			}
 		}
 	}
 
+	if !changed {
+		return arguments, nil
+	}
 	coercedJSON, err := json.Marshal(argsMap)
 	if err != nil {
-		return nil, fmt.Errorf("无法将修正后的参数重新编码为JSON: %w", err)
+		return "", fmt.Errorf("无法将修正后的参数重新编码为JSON: %w", err)
 	}
-
-	return coercedJSON, nil
+	return string(coercedJSON), nil
 }
 
-func (c *client) ExecuteTool(ctx context.Context, clientName string, toolName string, arguments jsontext.Value) (string, error) {
-	c.mu.RLock()
-	cfg, cfgOk := c.configs[clientName]
-	mcpClient, clientOk := c.clients[clientName]
-	clientTools, toolsOk := c.tools[clientName]
-	var tool mcp.Tool
-	var toolOk bool
-	if toolsOk {
-		tool, toolOk = clientTools[toolName]
-	}
-	c.mu.RUnlock()
+type mcpCallToolResult struct {
+	IsError           bool           `json:"isError"`
+	StructuredContent jsontext.Value `json:"structuredContent"`
+	Content           []struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Annotations *struct {
+			Audience []string `json:"audience"`
+		} `json:"annotations"`
+	} `json:"content"`
+}
 
-	if !cfgOk {
-		return "", fmt.Errorf("未找到名为 '%s' 的MCP客户端配置", clientName)
-	}
-	if !clientOk {
-		return "", fmt.Errorf("未找到名为 '%s' 的MCP逻辑客户端", clientName)
-	}
-
-	// 对LLM生成的参数进行类型矫正
-	finalArguments := arguments
-	if toolOk && tool.InputSchema != nil {
-		schemaBytes, err := json.Marshal(tool.InputSchema)
-		if err != nil {
-			c.log.Warnf("无法序列化工具 '%s' 的InputSchema: %v。将尝试使用原始参数。", toolName, err)
-		} else {
-			var inputSchema jsonschema.Schema
-			if err := json.Unmarshal(schemaBytes, &inputSchema); err != nil {
-				c.log.Warnf("无法反序列化工具 '%s' 的InputSchema为jsonschema.Schema: %v。将尝试使用原始参数。", toolName, err)
-			} else {
-				correctedArgs, err := c.coerceArguments(arguments, &inputSchema)
-				if err != nil {
-					c.log.Warnf("MCP工具 '%s' 的参数类型转换失败: %v。将尝试使用原始参数。", toolName, err)
-				} else {
-					finalArguments = correctedArgs
-				}
-			}
-		}
+// unwrapCallToolResult 解包 officialmcp 序列化的 CallToolResult，提取结构化/文本结果并按受众优先级提取错误
+func unwrapCallToolResult(raw string) (string, error) {
+	var res mcpCallToolResult
+	if json.Unmarshal([]byte(raw), &res) != nil {
+		return raw, nil
 	}
 
-	// 为本次调用配置无状态 Streamable HTTP Transport
-	httpClient := &http.Client{
-		Transport: &transportWithAuth{
-			RoundTripper: http.DefaultTransport,
-			token:        cfg.Auth,
-		},
-	}
-	transport := &mcp.StreamableClientTransport{
-		Endpoint:             cfg.Url,
-		HTTPClient:           httpClient,
-		DisableStandaloneSSE: true, // MCP2.0 2026-07-28规范无状态模式，跳过独立SSE流
-		MaxRetries:           -1,   // MCP2.0 2026-07-28规范无状态模式：禁用重试
-	}
-
-	// 按需执行 连接-调用-关闭
-	session, err := mcpClient.Connect(ctx, transport, nil)
-	if err != nil {
-		return "", fmt.Errorf("[连接工具错误]%w", err)
-	}
-	defer session.Close()
-
-	params := mcp.CallToolParams{
-		Name:      toolName,
-		Arguments: finalArguments,
-	}
-
-	res, err := session.CallTool(ctx, &params)
-	if err != nil {
-		return "", fmt.Errorf("[调用工具错误]%w", err)
+	hasStructured := len(res.StructuredContent) > 0 && string(res.StructuredContent) != "null"
+	if !res.IsError && res.Content == nil && !hasStructured {
+		return raw, nil
 	}
 
 	if res.IsError {
-		// 优先提取面向Assistant(AI)的错误信息，避免拼接冗长的用户提示语
 		var assistantErr, userErr, defaultErr strings.Builder
-		for _, content := range res.Content {
-			if textContent, ok := content.(*mcp.TextContent); ok {
-				isAssistant := false
-				isUser := false
-				// 解析受众(Audience)标签
-				if textContent.Annotations != nil {
-					for _, role := range textContent.Annotations.Audience {
-						switch role {
-						case openai.ChatMessageRoleAssistant:
-							isAssistant = true
-						case openai.ChatMessageRoleUser:
-							isUser = true
-						}
+		for _, item := range res.Content {
+			if item.Type != "" && item.Type != "text" {
+				continue
+			}
+			var isAssistant, isUser bool
+			if item.Annotations != nil {
+				for _, role := range item.Annotations.Audience {
+					switch role {
+					case openai.ChatMessageRoleAssistant:
+						isAssistant = true
+					case openai.ChatMessageRoleUser:
+						isUser = true
 					}
 				}
-				if isAssistant {
-					assistantErr.WriteString(textContent.Text)
-				} else if isUser {
-					userErr.WriteString(textContent.Text)
-				} else {
-					defaultErr.WriteString(textContent.Text)
-				}
+			}
+			switch {
+			case isAssistant:
+				assistantErr.WriteString(item.Text)
+			case isUser:
+				userErr.WriteString(item.Text)
+			default:
+				defaultErr.WriteString(item.Text)
 			}
 		}
 
 		// 按优先级返回: Assistant > User > Default
-		// Assistant信息通常包含具体的技术错误细节，最适合LLM进行自我修正或判断
-		if assistantErr.Len() > 0 {
-			return "", fmt.Errorf("[工具响应错误] %s", assistantErr.String())
-		}
-		if userErr.Len() > 0 {
-			return "", fmt.Errorf("[工具响应错误] %s", userErr.String())
-		}
-		if defaultErr.Len() > 0 {
-			return "", fmt.Errorf("[工具响应错误] %s", defaultErr.String())
-		}
-
-		return "", fmt.Errorf("[工具响应错误] 未知错误")
+		errMsg := cmp.Or(assistantErr.String(), userErr.String(), defaultErr.String(), "未知错误")
+		return "", fmt.Errorf("[工具响应错误] %s", errMsg)
 	}
 
-	// MCP2.0 2026-07-28规范: 优先读取 StructuredContent，兼容服务端 outputSchema
-	if res.StructuredContent != nil {
-		if b, err := json.Marshal(res.StructuredContent); err == nil {
-			return string(b), nil
-		}
+	if hasStructured {
+		return string(res.StructuredContent), nil
 	}
 
-	// 回退至 TextContent
-	var resultBuilder strings.Builder
-	for _, content := range res.Content {
-		if textContent, ok := content.(*mcp.TextContent); ok {
-			resultBuilder.WriteString(textContent.Text)
+	var sb strings.Builder
+	for _, item := range res.Content {
+		if item.Type == "" || item.Type == "text" {
+			sb.WriteString(item.Text)
 		}
 	}
-	return resultBuilder.String(), nil
+	return sb.String(), nil
 }

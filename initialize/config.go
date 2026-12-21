@@ -266,14 +266,20 @@ func (i *Initializer) HandleConfigChange(ctx context.Context, oldConfig, newConf
 			oldMap, newMap := oldConfig.MCPServers, newConfig.MCPServers
 			for name, oldCfg := range oldMap {
 				if newCfg, ok := newMap[name]; !ok {
-					_ = global.MCPService.RemoveClient(name)
+					if err := global.MCPService.RemoveClient(name); err != nil {
+						global.Log.Warnf("移除MCP客户端 '%s' 失败: %v", name, err)
+					}
 				} else if !reflect.DeepEqual(oldCfg, newCfg) {
-					_ = global.MCPService.AddOrUpdateClient(egCtx, name, newCfg)
+					if err := global.MCPService.AddOrUpdateClient(egCtx, name, newCfg); err != nil {
+						global.Log.Warnf("热更新MCP客户端 '%s' 失败: %v", name, err)
+					}
 				}
 			}
 			for name, newCfg := range newMap {
 				if _, ok := oldMap[name]; !ok {
-					_ = global.MCPService.AddOrUpdateClient(egCtx, name, newCfg)
+					if err := global.MCPService.AddOrUpdateClient(egCtx, name, newCfg); err != nil {
+						global.Log.Warnf("新增MCP客户端 '%s' 失败: %v", name, err)
+					}
 				}
 			}
 			addReloaded("mcp_servers")

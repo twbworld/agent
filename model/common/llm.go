@@ -67,5 +67,5 @@ type ToolArgsTransfer struct {
 
 // ToolArgsPrivateNote 添加私密备注工具参数
 type ToolArgsPrivateNote struct {
-	Note string `json:"note"`
+	Note string `json:"note" jsonschema:"required" jsonschema_description:"备注信息"`
 }

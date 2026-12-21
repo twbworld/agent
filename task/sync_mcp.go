@@ -2,13 +2,13 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/mcp"
-	"github.com/twbworld/agent/model/config"
+	"golang.org/x/sync/errgroup"
 )
 
 // MCPCapabilitiesReloader 刷新所有或指定的 MCP 服务的能力。
@@ -36,14 +36,12 @@ func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string
 		targetMCPName := mcpName[0]
 		cfg, ok := mcpConfigs[targetMCPName]
 		if !ok {
-			err := fmt.Errorf("未在配置中找到名为 '%s' 的MCP服务,刷新操作已中止", targetMCPName)
-			return err
+			return fmt.Errorf("未在配置中找到名为 '%s' 的MCP服务,刷新操作已中止", targetMCPName)
 		}
 
 		global.Log.Infof("开始刷新MCP服务 '%s' 的能力...", targetMCPName)
 		if err := global.MCPService.AddOrUpdateClient(ctx, targetMCPName, cfg); err != nil {
-			finalError := fmt.Errorf("刷新MCP '%s' 能力时发生错误: %w", targetMCPName, err)
-			return finalError
+			return fmt.Errorf("刷新MCP '%s' 能力时发生错误: %w", targetMCPName, err)
 		}
 		global.Log.Infof("MCP服务 '%s' 的能力刷新完成", targetMCPName)
 		return nil
@@ -52,40 +50,24 @@ func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string
 	// 否则，刷新所有MCP服务
 	global.Log.Info("开始刷新所有MCP服务能力...")
 
-	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var errs []error
+	errs := make([]error, 0, len(mcpConfigs))
+	g, gCtx := errgroup.WithContext(ctx)
 
 	for name, cfg := range mcpConfigs {
-		wg.Add(1)
-		go func(name string, cfg config.MCP) {
-			defer wg.Done()
-			// AddOrUpdateClient 是线程安全的，它处理连接、发现工具和更新内部缓存的逻辑。
-			if ctx.Err() != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("MCP客户端 '%s' 刷新被取消: %w", name, ctx.Err()))
-				mu.Unlock()
-				return
-			}
-			err := global.MCPService.AddOrUpdateClient(ctx, name, cfg)
-			if err != nil {
+		g.Go(func() error {
+			if err := global.MCPService.AddOrUpdateClient(gCtx, name, cfg); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("刷新MCP客户端 '%s' 失败: %w", name, err))
 				mu.Unlock()
 			}
-		}(name, cfg)
+			return nil
+		})
 	}
-
-	wg.Wait()
+	_ = g.Wait()
 
 	if len(errs) > 0 {
-		var combinedErr strings.Builder
-		for _, e := range errs {
-			combinedErr.WriteString(e.Error())
-			combinedErr.WriteString("; ")
-		}
-		finalError := fmt.Errorf("刷新MCP能力时发生错误: %s", strings.TrimRight(combinedErr.String(), "; "))
-		return finalError
+		return fmt.Errorf("刷新MCP能力时发生错误: %w", errors.Join(errs...))
 	}
 
 	global.Log.Info("所有MCP服务能力刷新完成")

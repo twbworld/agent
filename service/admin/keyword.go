@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"sort"
@@ -10,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
@@ -38,13 +39,32 @@ type KeywordService interface {
 }
 
 type keywordService struct {
-	taskManager *task.Manager
-	async       serviceCommon.AsyncService
+	taskManager    *task.Manager
+	async          serviceCommon.AsyncService
+	questionTpl    prompt.ChatTemplate
+	questionSchema *jsonschema.Schema
+	questionParser schema.MessageParser[common.GenerateQuestionResponse]
 }
 
 // NewKeywordService 创建 KeywordService 实例。
 func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService) KeywordService {
-	return &keywordService{taskManager: tm, async: async}
+	r := jsonschema.Reflector{
+		AllowAdditionalProperties: false,
+		DoNotReference:            true,
+	}
+	return &keywordService{
+		taskManager: tm,
+		async:       async,
+		questionTpl: prompt.FromMessages(
+			schema.FString,
+			schema.SystemMessage("{systemPrompt}"),
+			schema.UserMessage("{context}"),
+		),
+		questionSchema: r.Reflect(&common.GenerateQuestionResponse{}),
+		questionParser: schema.NewMessageJSONParser[common.GenerateQuestionResponse](&schema.MessageJSONParseConfig{
+			ParseFrom: schema.MessageParseFromContent,
+		}),
+	}
 }
 
 func (s *keywordService) ListItems(ctx context.Context) ([]*common.KnowledgeItem, error) {
@@ -214,37 +234,25 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 		return nil, errors.New("服务暂不可用, 请联系管理员")
 	}
 
-	var prompt enum.Prompt
+	systemPrompt := enum.PromptQuestionFromContent
 	if req.Type == "keyword" {
-		prompt = enum.PromptQuestionFromKeyword
-	} else {
-		prompt = enum.PromptQuestionFromContent
+		systemPrompt = enum.PromptQuestionFromKeyword
 	}
-	// 定义符合 Structured Outputs 要求的严格 Schema 约束
-	questionSchema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"questions": map[string]any{
-				"type": "array",
-				"items": map[string]any{
-					"type": "string",
-				},
-				"description": "生成的相关问题列表",
-			},
-		},
-		"required":             []string{"questions"},
-		"additionalProperties": false,
+
+	messages, err := s.questionTpl.Format(ctx, map[string]any{
+		"systemPrompt": string(systemPrompt),
+		"context":      req.Context,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("格式化问题生成提示词失败: %w", err)
 	}
 
 	// 使用结构化输出调用小模型
 	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-		Role: enum.LLMRoleSummary,
-		Messages: []*schema.Message{
-			schema.SystemMessage(string(prompt)),
-			schema.UserMessage(req.Context),
-		},
+		Role:            enum.LLMRoleSummary,
+		Messages:        messages,
 		SchemaName:      enum.SchemaNameGenerateQuestion,
-		Schema:          questionSchema,
+		Schema:          s.questionSchema,
 		Strict:          true,
 		DisableThinking: true,
 	})
@@ -252,25 +260,13 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 		return nil, fmt.Errorf("调用LLM生成问题失败: %w", err)
 	}
 
-	// 容错清洗：部分开源模型可能在 JSON 外包裹 Markdown 代码块
-	jsonContent := strings.TrimSpace(respMsg.Content)
-	if after, ok := strings.CutPrefix(jsonContent, "```json"); ok {
-		jsonContent = after
-		jsonContent = strings.TrimSuffix(jsonContent, "```")
-		jsonContent = strings.TrimSpace(jsonContent)
-	} else if after, ok := strings.CutPrefix(jsonContent, "```"); ok {
-		jsonContent = after
-		jsonContent = strings.TrimSuffix(jsonContent, "```")
-		jsonContent = strings.TrimSpace(jsonContent)
-	}
-
-	var resp common.GenerateQuestionResponse
-	if err := json.Unmarshal([]byte(jsonContent), &resp); err != nil {
+	resp, err := llm.ParseStructuredOutput(ctx, s.questionParser, respMsg)
+	if err != nil {
 		return nil, fmt.Errorf("解析问题JSON失败: %w, 原始返回: %s", err, respMsg.Content)
 	}
 
 	// 保底过滤，剔除空字符串
-	var cleanedQuestions []string
+	cleanedQuestions := make([]string, 0, len(resp.Questions))
 	for _, q := range resp.Questions {
 		if trimmed := strings.TrimSpace(q); trimmed != "" {
 			cleanedQuestions = append(cleanedQuestions, trimmed)

@@ -42,13 +42,13 @@ type LLMMessage struct {
 // TriageResult 结构体定义了分诊台LLM返回的JSON格式
 type TriageResult struct {
 	// 用户意图
-	Intent string `json:"intent"`
+	Intent string `json:"intent" jsonschema:"required"`
 	// 用户情绪
-	Emotion string `json:"emotion"`
+	Emotion string `json:"emotion" jsonschema:"required"`
 	// 紧急程度
-	Urgency string `json:"urgency"`
+	Urgency string `json:"urgency" jsonschema:"required"`
 	// 匹配到的参考问题编号 (0表示无匹配)
-	MatchedQuestionIndex int `json:"matched_question_index"`
+	MatchedQuestionIndex int `json:"matched_question_index" jsonschema:"required"`
 }
 
 // LLMComplexResponse 定义了大型LLM复杂生成的最终结构化输出格式

@@ -31,5 +31,5 @@ type GenerateQuestionRequest struct {
 
 // GenerateQuestionResponse 是 AI 问题生成助手的响应体。
 type GenerateQuestionResponse struct {
-	Questions []string `json:"questions"`
+	Questions []string `json:"questions" jsonschema:"required,description=生成的相关问题列表"`
 }

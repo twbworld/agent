@@ -233,3 +233,26 @@ func filterContent(rawAnswer string) string {
 	}
 	return strings.TrimSpace(rawAnswer)
 }
+
+// ParseStructuredOutput 清洗可能残留的 Markdown 代码块围栏，并通过 Eino MessageParser 解析结构化输出
+func ParseStructuredOutput[T any](ctx context.Context, parser schema.MessageParser[T], msg *schema.Message) (T, error) {
+	var zero T
+	if msg == nil {
+		return zero, errors.New("LLM返回空消息")
+	}
+
+	cleaned := *msg
+	cleaned.Content = stripCodeFence(msg.Content)
+	return parser.Parse(ctx, &cleaned)
+}
+
+func stripCodeFence(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if after, ok := strings.CutPrefix(raw, "```json"); ok {
+		return strings.TrimSpace(strings.TrimSuffix(after, "```"))
+	}
+	if after, ok := strings.CutPrefix(raw, "```"); ok {
+		return strings.TrimSpace(strings.TrimSuffix(after, "```"))
+	}
+	return raw
+}

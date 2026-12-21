@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -23,6 +24,21 @@ import (
 	serviceCommon "github.com/twbworld/agent/service/common"
 )
 
+const triageUserTemplate = `{{- if .contextPrompt}}## 上下文信息{{.contextPrompt}}
+
+{{end -}}
+{{- if .questions}}## 可能相关的问题{{range .questions}}
+{{.Index}}. {{.Text}}{{end}}
+
+{{end -}}
+## 用户最新输入
+{{.content}}`
+
+type triageQuestion struct {
+	Index int
+	Text  string
+}
+
 type LLMService interface {
 	Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
 	// RunReActLoop 控制着LLM进行"思考-调用-观察"的多轮循环，并处理最终响应
@@ -30,30 +46,27 @@ type LLMService interface {
 }
 
 type llmService struct {
-	alert      serviceCommon.AlertService
-	localTools []*schema.ToolInfo
+	alert        serviceCommon.AlertService
+	localTools   []*schema.ToolInfo
+	triageTpl    prompt.ChatTemplate
+	triageParser schema.MessageParser[common.TriageResult]
 }
 
 func NewLLMService(alert serviceCommon.AlertService) LLMService {
 	return &llmService{
 		alert:      alert,
 		localTools: getToolDefinitions(),
+		// 保持 System -> History -> User 的前缀顺序，最大化 KV Cache 命中率
+		triageTpl: prompt.FromMessages(
+			schema.GoTemplate,
+			schema.SystemMessage(string(enum.PromptTriage)),
+			schema.MessagesPlaceholder("history", true),
+			schema.UserMessage(triageUserTemplate),
+		),
+		triageParser: schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
+			ParseFrom: schema.MessageParseFromContent,
+		}),
 	}
-}
-
-// 清洗并降级容错提取 JSON 的公共方法
-func (s *llmService) cleanJSON(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if after, ok := strings.CutPrefix(raw, "```json"); ok {
-		raw = after
-		raw = strings.TrimSuffix(raw, "```")
-		return strings.TrimSpace(raw)
-	} else if after, ok := strings.CutPrefix(raw, "```"); ok {
-		raw = after
-		raw = strings.TrimSuffix(raw, "```")
-		return strings.TrimSpace(raw)
-	}
-	return raw
 }
 
 func (s *llmService) Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
@@ -61,83 +74,38 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 		return nil, fmt.Errorf("LLM客户端未初始化")
 	}
 
-	// 构建发送给小模型的prompt
-	var finalContent strings.Builder
-
 	contextPrompt, err := s.buildContextPrompt(sender)
 	if err != nil {
 		global.Log.Warnf("[Triage] 构建上下文提示词失败: %v", err)
-	} else if contextPrompt != "" {
-		finalContent.WriteString("## 上下文信息")
-		finalContent.WriteString(contextPrompt)
+		contextPrompt = ""
 	}
 
-	allowedIndices := []int{0}
-
-	if len(retrievedQuestions) > 0 {
-		for i := 1; i <= len(retrievedQuestions); i++ {
-			allowedIndices = append(allowedIndices, i)
-		}
-
-		finalContent.WriteString("\n\n## 可能相关的问题")
-		for i, q := range retrievedQuestions {
-			fmt.Fprintf(&finalContent, "\n%d. %s", i+1, q)
-		}
+	questions := make([]triageQuestion, 0, len(retrievedQuestions))
+	for i, q := range retrievedQuestions {
+		questions = append(questions, triageQuestion{Index: i + 1, Text: q})
 	}
 
-	finalContent.WriteString("\n\n## 用户最新输入\n")
-	finalContent.WriteString(content)
+	vars := map[string]any{
+		"contextPrompt": contextPrompt,
+		"questions":     questions,
+		"content":       content,
+	}
+	if len(history) > 0 {
+		vars["history"] = toSchemaMessages(history)
+	}
 
-	triageSchema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"intent": map[string]any{
-				"type": "string",
-				"enum": []string{
-					string(enum.TriageIntentBusiness),
-					string(enum.TriageIntentRequestHuman),
-					string(enum.TriageIntentOffTopic),
-				},
-				"description": string(enum.TriageDescIntent),
-			},
-			"emotion": map[string]any{
-				"type": "string",
-				"enum": []string{
-					string(enum.TriageEmotionNegative),
-					string(enum.TriageEmotionNeutral),
-					string(enum.TriageEmotionPositive),
-				},
-				"description": string(enum.TriageDescEmotion),
-			},
-			"urgency": map[string]any{
-				"type": "string",
-				"enum": []string{
-					string(enum.TriageUrgencyHigh),
-					string(enum.TriageUrgencyNormal),
-				},
-				"description": string(enum.TriageDescUrgency),
-			},
-			"matched_question_index": map[string]any{
-				"type":        "integer",
-				"enum":        allowedIndices,
-				"description": string(enum.TriageDescAnswerID),
-			},
-		},
-		"required":             []string{"intent", "emotion", "urgency", "matched_question_index"},
-		"additionalProperties": false, //是否约束参数下的字段,避免幻觉参数
+	// 按 Context(键已排序) -> RAG问题 -> 用户输入 的确定性顺序格式化提示词
+	messages, err := s.triageTpl.Format(ctx, vars)
+	if err != nil {
+		return nil, fmt.Errorf("格式化分诊台提示词失败: %w", err)
 	}
 
 	// 调用小模型,使用结构化输出
-	messages := make([]*schema.Message, 0, len(history)+2)
-	messages = append(messages, schema.SystemMessage(string(enum.PromptTriage)))
-	messages = append(messages, toSchemaMessages(history)...)
-	messages = append(messages, schema.UserMessage(finalContent.String()))
-
 	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
 		Role:            enum.LLMRoleTriage,
 		Messages:        messages,
 		SchemaName:      enum.SchemaNameTriage,
-		Schema:          triageSchema,
+		Schema:          buildTriageSchema(len(retrievedQuestions)),
 		Strict:          true,
 		DisableThinking: true,
 	})
@@ -148,14 +116,57 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 		return nil, fmt.Errorf("分诊台LLM调用失败: %w", err)
 	}
 
-	cleanContent := s.cleanJSON(respMsg.Content)
-
-	var triageResult common.TriageResult
-	if err := json.Unmarshal([]byte(cleanContent), &triageResult); err != nil {
+	triageResult, err := llm.ParseStructuredOutput(ctx, s.triageParser, respMsg)
+	if err != nil {
 		return nil, fmt.Errorf("解析分诊台返回的JSON失败: %w, 原始返回: %s", err, respMsg.Content)
 	}
 
 	return &triageResult, nil
+}
+
+// buildTriageSchema 通过结构体反射生成基础 Schema，并绑定 enum 枚举与动态候选索引
+func buildTriageSchema(questionCount int) *jsonschema.Schema {
+	r := jsonschema.Reflector{
+		AllowAdditionalProperties: false,
+		DoNotReference:            true,
+	}
+	s := r.Reflect(&common.TriageResult{})
+	if s.Properties == nil {
+		return s
+	}
+
+	if prop, ok := s.Properties.Get("intent"); ok {
+		prop.Description = string(enum.TriageDescIntent)
+		prop.Enum = []any{
+			string(enum.TriageIntentBusiness),
+			string(enum.TriageIntentRequestHuman),
+			string(enum.TriageIntentOffTopic),
+		}
+	}
+	if prop, ok := s.Properties.Get("emotion"); ok {
+		prop.Description = string(enum.TriageDescEmotion)
+		prop.Enum = []any{
+			string(enum.TriageEmotionNegative),
+			string(enum.TriageEmotionNeutral),
+			string(enum.TriageEmotionPositive),
+		}
+	}
+	if prop, ok := s.Properties.Get("urgency"); ok {
+		prop.Description = string(enum.TriageDescUrgency)
+		prop.Enum = []any{
+			string(enum.TriageUrgencyHigh),
+			string(enum.TriageUrgencyNormal),
+		}
+	}
+	if prop, ok := s.Properties.Get("matched_question_index"); ok {
+		allowedIndices := make([]any, 0, questionCount+1)
+		for i := range questionCount + 1 {
+			allowedIndices = append(allowedIndices, i)
+		}
+		prop.Description = string(enum.TriageDescAnswerID)
+		prop.Enum = allowedIndices
+	}
+	return s
 }
 
 // 从 sender 对象构建上下文提示字符串

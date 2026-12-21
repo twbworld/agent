@@ -10,8 +10,10 @@ import (
 
 	"github.com/twbworld/agent/task"
 
+	"github.com/cloudwego/eino/callbacks"
 	"github.com/gin-gonic/gin"
 	"github.com/twbworld/agent/global"
+	"github.com/twbworld/agent/internal/llm"
 	"github.com/twbworld/agent/router"
 	"github.com/twbworld/agent/service"
 	"github.com/twbworld/agent/service/admin"
@@ -31,6 +33,8 @@ func Start(initCtx context.Context, initializer *Initializer, taskManager *task.
 	initializer.loadData(initCtx, taskManager)
 
 	service.Common = common.NewServiceGroup()
+	// 注册 Eino 全局可观测性切面（非并发安全，必须在组件调度开始前单次注入）
+	callbacks.AppendGlobalHandlers(llm.NewObservabilityHandler(global.Log, service.Common.AlertService))
 	service.User = user.NewServiceGroup(service.Common.AsyncService, service.Common.AlertService)
 	service.Admin = admin.NewServiceGroup(taskManager, service.Common.AsyncService, global.Notifier)
 

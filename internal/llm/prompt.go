@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/schema"
 	"github.com/sirupsen/logrus"
@@ -116,11 +118,13 @@ func NewPromptManager(log *logrus.Logger) PromptManager {
 }
 
 func (p *promptManager) FormatQuestion(ctx context.Context, questionType, contextText string) ([]*schema.Message, error) {
+	name := "question_content"
 	tpl := p.questionFromContentTpl
 	if questionType == "keyword" {
+		name = "question_keyword"
 		tpl = p.questionFromKeywordTpl
 	}
-	return tpl.Format(ctx, map[string]any{
+	return p.format(ctx, name, tpl, map[string]any{
 		"context": contextText,
 	})
 }
@@ -140,7 +144,7 @@ func (p *promptManager) FormatTriage(ctx context.Context, in TriagePromptInput) 
 		vars["history"] = in.History
 	}
 
-	return p.triageTpl.Format(ctx, vars)
+	return p.format(ctx, "triage", p.triageTpl, vars)
 }
 
 func (p *promptManager) FormatAgent(ctx context.Context, in AgentPromptInput) ([]*schema.Message, error) {
@@ -166,7 +170,22 @@ func (p *promptManager) FormatAgent(ctx context.Context, in AgentPromptInput) ([
 		vars["history"] = in.History
 	}
 
-	return p.agentTpl.Format(ctx, vars)
+	return p.format(ctx, "agent", p.agentTpl, vars)
+}
+
+func (p *promptManager) format(ctx context.Context, name string, tpl prompt.ChatTemplate, vars map[string]any) ([]*schema.Message, error) {
+	tplType := "DefaultChatTemplate"
+	if typer, ok := tpl.(components.Typer); ok {
+		tplType = typer.GetType()
+	}
+
+	// DefaultChatTemplate.Format 内部已自带回调触发，此处仅注入业务 Name 并继承全局 Handlers
+	cbCtx := callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      name,
+		Type:      tplType,
+		Component: components.ComponentOfPrompt,
+	})
+	return tpl.Format(cbCtx, vars)
 }
 
 // buildContextPrompt 从 sender 对象构建确定性排序的上下文提示字符串

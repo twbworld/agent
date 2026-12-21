@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -10,6 +11,8 @@ import (
 	"sync/atomic"
 
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/sirupsen/logrus"
@@ -112,6 +115,17 @@ func (c *client) Chat(ctx context.Context, req *ChatRequest) (*schema.Message, e
 	if len(extraFields) > 0 {
 		opts = append(opts, einoopenai.WithExtraFields(extraFields))
 	}
+
+	modelType := "OpenAI"
+	if typer, ok := chatModel.(components.Typer); ok {
+		modelType = typer.GetType()
+	}
+	// 独立组件调用注入 RunInfo（保留外部/全局 Handlers），让可观测性切面识别模型角色
+	ctx = callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      cmp.Or(string(req.Role), "default"),
+		Type:      modelType,
+		Component: components.ComponentOfChatModel,
+	})
 
 	msg, err := chatModel.Generate(ctx, req.Messages, opts...)
 	if err != nil {

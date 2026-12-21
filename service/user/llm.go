@@ -395,12 +395,6 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	var isTransfer bool
 	var transferReason enum.TransferToHuman
 
-	userPrompt := ""
-	if len(messages) > 0 {
-		userPrompt = messages[len(messages)-1].Content
-	}
-	global.Log.Debugf("ReAct==========提示词: %s 工具个数: %d", userPrompt, len(tools))
-
 	// 利用底层的 ChatAuto 处理自动化 ReAct
 	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq, func(tCtx context.Context, toolName, arguments string) (string, error) {
 		global.Log.Debugf("LLM调用[%s]工具==========参数: %s", toolName, arguments)

@@ -15,8 +15,6 @@ import (
 	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
-	"github.com/sirupsen/logrus"
-	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
 )
@@ -46,18 +44,16 @@ type Service interface {
 
 type client struct {
 	chatModels map[enum.LLMRole]model.ToolCallingChatModel
-	llmConfigs map[enum.LLMRole]*config.LLM
 }
 
-func NewClient(log *logrus.Logger, chatModels map[enum.LLMRole]model.ToolCallingChatModel, configs map[enum.LLMRole]*config.LLM) Service {
+func NewClient(chatModels map[enum.LLMRole]model.ToolCallingChatModel) Service {
 	return &client{
 		chatModels: chatModels,
-		llmConfigs: configs,
 	}
 }
 
 func (c *client) pickModel(role enum.LLMRole) (model.ToolCallingChatModel, error) {
-	if len(c.llmConfigs) == 0 {
+	if len(c.chatModels) == 0 {
 		return nil, errors.New("未找到LLM配置")
 	}
 	if cm, ok := c.chatModels[role]; ok && cm != nil {

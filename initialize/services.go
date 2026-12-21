@@ -230,11 +230,7 @@ func (i *Initializer) initLLM(ctx context.Context) error {
 		return err
 	}
 
-	global.LLMService = llm.NewClient(
-		global.Log,
-		llmClients,
-		llmConfigs,
-	)
+	global.LLMService = llm.NewClient(llmClients)
 	global.Log.Info("LLM服务初始化成功")
 	return nil
 }

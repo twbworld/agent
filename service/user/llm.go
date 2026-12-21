@@ -23,21 +23,6 @@ import (
 	serviceCommon "github.com/twbworld/agent/service/common"
 )
 
-const triageUserTemplate = `{{- if .contextPrompt}}## 上下文信息{{.contextPrompt}}
-
-{{end -}}
-{{- if .questions}}## 可能相关的问题{{range .questions}}
-{{.Index}}. {{.Text}}{{end}}
-
-{{end -}}
-## 用户最新输入
-{{.content}}`
-
-type triageQuestion struct {
-	Index int
-	Text  string
-}
-
 type LLMService interface {
 	Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
 	// RunReActLoop 控制着LLM进行"思考-调用-观察"的多轮循环，并处理最终响应
@@ -150,98 +135,10 @@ func buildTriageSchema(questionCount int) *jsonschema.Schema {
 	return s
 }
 
-// 从 sender 对象构建上下文提示字符串
-func (s *llmService) buildContextPrompt(sender common.Sender) (string, error) {
-	attrMap, err := customAttributesToMap(sender.CustomAttributes)
-	if err != nil {
-		return "", fmt.Errorf("转换CustomAttributes为map失败: %w", err)
-	}
-
-	// 将 identifier(用户唯一id) 添加到提示词
-	if sender.Identifier != nil && *sender.Identifier != "" {
-		attrMap[common.MCPArgUserId] = *sender.Identifier
-	}
-
-	if len(attrMap) == 0 {
-		return "", nil
-	}
-
-	// 提取并排序 Keys，确保 Prompt 的确定性，从而提高 KV Cache 命中率
-	keys := make([]string, 0, len(attrMap))
-	for k := range attrMap {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	var attrBuilder strings.Builder
-	hasContent := false
-	for _, key := range keys {
-		value := attrMap[key]
-		if value == nil {
-			continue
-		}
-		if vStr, ok := value.(string); ok && vStr != "" {
-			fmt.Fprintf(&attrBuilder, "\n- %s: %s", key, vStr)
-			hasContent = true
-		} else if _, ok := value.(string); !ok {
-			fmt.Fprintf(&attrBuilder, "\n- %s: %v", key, value)
-			hasContent = true
-		}
-	}
-
-	if !hasContent {
-		return "", nil
-	}
-
-	return attrBuilder.String(), nil
-}
-
-func customAttributesToMap(attrs common.CustomAttributes) (map[string]any, error) {
-	var attrMap map[string]any
-	bytes, err := json.Marshal(attrs)
-	if err != nil {
-		return nil, err
-	}
-	err = json.Unmarshal(bytes, &attrMap)
-	if err != nil {
-		return nil, err
-	}
-	return attrMap, nil
-}
-
 type mappedTool struct {
 	ClientName string
 	ToolName   string
 	Def        mcp.Tool
-}
-
-// buildAgentUserPrompt 按照 Context -> Docs -> Time -> Question 的确定性顺序组装用户提示词，最大化 KV Cache 命中率
-func (s *llmService) buildAgentUserPrompt(content string, referenceDocs []dao.SearchResult, sender common.Sender) string {
-	var sb strings.Builder
-	contextPrompt, err := s.buildContextPrompt(sender)
-	if err != nil {
-		global.Log.Warnf("[RunReActLoop] 构建上下文提示词失败: %v", err)
-	} else if contextPrompt != "" {
-		sb.WriteString("## 上下文信息")
-		sb.WriteString(contextPrompt)
-	}
-
-	if len(referenceDocs) > 0 {
-		sb.WriteString("\n\n## 参考资料")
-		for _, doc := range referenceDocs {
-			question := cmp.Or(doc.Question, "相关信息")
-			fmt.Fprintf(&sb, "\n[问题]: %s[回答]: %s", question, doc.Answer)
-		}
-	}
-
-	sb.WriteString("\n\n## 当前系统时间\n")
-	tz := cmp.Or(global.Tz, time.Local)
-	now := time.Now().In(tz)
-	fmt.Fprintf(&sb, "%s (星期%s) [%s]", now.Format(time.DateTime), [...]string{"日", "一", "二", "三", "四", "五", "六"}[now.Weekday()], tz.String())
-	sb.WriteString("\n\n## 用户最新输入\n")
-	sb.WriteString(content)
-
-	return sb.String()
 }
 
 // buildMCPTools 获取并装配 MCP 工具定义为 Eino ToolInfo 格式，按字母排序以最大化 KV Cache 命中率

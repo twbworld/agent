@@ -398,7 +398,6 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	global.Log.Debugf("分诊台结果====%+v", triage)
 
 	if errors.Is(err, llm.ErrLLMDown) {
-		s.alert.SendAlert(ctx, "llm_down", fmt.Sprintf("🚨 LLM分诊台服务宕机/不可用: %v", err), 5*time.Minute)
 		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
 		return
 	}
@@ -462,9 +461,6 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			global.Log.Debugf("会话 %s 的AI任务被主动取消，静默退出", msg.SessionID)
 			return
-		}
-		if errors.Is(err, llm.ErrLLMDown) {
-			s.alert.SendAlert(ctx, "llm_down", fmt.Sprintf("🚨 LLM大模型服务宕机/不可用: %v", err), 5*time.Minute)
 		}
 
 		reason := enum.TransferToHuman2

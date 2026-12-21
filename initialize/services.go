@@ -1,15 +1,15 @@
 package initialize
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/v2"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
@@ -27,54 +27,6 @@ import (
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
 )
-
-type llmTransport struct {
-	Base http.RoundTripper
-}
-
-func (t *llmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 1. 卫语句检查：非目标请求直接透传，0 级嵌套
-	enabled, _ := req.Context().Value(llm.DisableThinkingKey).(bool)
-	if !enabled || req.Body == nil {
-		return t.Base.RoundTrip(req)
-	}
-
-	// 2. 注入参数（内部做好容错，失败也不中断主请求）
-	_ = injectDisableThinking(req)
-
-	return t.Base.RoundTrip(req)
-}
-
-// injectDisableThinking 篡改请求体，注入 {"enable_thinking": false}
-func injectDisableThinking(req *http.Request) error {
-	bodyBytes, err := io.ReadAll(req.Body)
-	if err != nil {
-		return err
-	}
-	// 防御性保底：读取后立即恢复未修改的 Body，确保后续无论在哪一步出错退出，原请求都不受损
-	req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-
-	var bodyMap map[string]any
-	if err := json.Unmarshal(bodyBytes, &bodyMap); err != nil {
-		return err
-	}
-
-	bodyMap["enable_thinking"] = false
-
-	newBodyBytes, err := json.Marshal(bodyMap)
-	if err != nil {
-		return err
-	}
-
-	// 覆写篡改后的请求体
-	req.Body = io.NopCloser(bytes.NewReader(newBodyBytes))
-	req.ContentLength = int64(len(newBodyBytes))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(newBodyBytes)), nil
-	}
-
-	return nil
-}
 
 func (i *Initializer) InitTz() error {
 	Location, err := time.LoadLocation(global.Config().Tz)
@@ -210,49 +162,65 @@ func (i *Initializer) dbClose() error {
 func (i *Initializer) initLLM(ctx context.Context) error {
 	llms := global.Config().LLM
 
-	// 如果三个槽位均未配置，则跳过初始化
+	// 如果核心槽位均未配置，则跳过初始化
 	if llms.Agent.Url == "" && llms.Triage.Url == "" {
 		global.Log.Info("LLM服务未配置，跳过初始化")
 		global.LLMService = nil
 		return nil
 	}
 
-	llmClients := make(map[enum.LLMRole]*openai.Client)
-	llmConfigs := make(map[enum.LLMRole]*config.LLM)
+	llmClients := make(map[enum.LLMRole]model.ToolCallingChatModel, 3)
+	llmConfigs := make(map[enum.LLMRole]*config.LLM, 3)
 
-	// 辅助方法：初始化指定角色的LLM配置
-	setupClient := func(role enum.LLMRole, cfg *config.LLM) {
+	// 辅助方法：初始化指定角色的 Eino ChatModel 实例
+	setupClient := func(role enum.LLMRole, cfg *config.LLM) error {
 		if cfg.Url == "" {
-			return
+			return nil
 		}
-		configObj := openai.DefaultConfig(cfg.Auth)
-		configObj.BaseURL = cfg.Url
 
 		minSafeTimeout := global.Config().Ai.AsyncJobTimeout
 		finalTimeout := max(cfg.Timeout, minSafeTimeout)
 
-		configObj.HTTPClient = &http.Client{
-			Timeout:   time.Duration(finalTimeout) * time.Second,
-			Transport: &llmTransport{Base: http.DefaultTransport},
+		var temp *float32
+		if cfg.Temperature != nil && *cfg.Temperature > 0 {
+			temp = cfg.Temperature
 		}
-		llmClients[role] = openai.NewClientWithConfig(configObj)
+
+		cm, err := einoopenai.NewChatModel(ctx, &einoopenai.ChatModelConfig{
+			APIKey:      cfg.Auth,
+			BaseURL:     cfg.Url,
+			Model:       cfg.Model,
+			Temperature: temp,
+			Timeout:     time.Duration(finalTimeout) * time.Second,
+		})
+		if err != nil {
+			return fmt.Errorf("初始化LLM实例失败 (role: %s, url: %s): %w", role, cfg.Url, err)
+		}
+
+		llmClients[role] = cm
 		llmConfigs[role] = cfg
+		return nil
 	}
 
-	setupClient(enum.LLMRoleSummary, &llms.Summary)
-	setupClient(enum.LLMRoleTriage, &llms.Triage)
-	setupClient(enum.LLMRoleAgent, &llms.Agent)
+	for role, cfg := range map[enum.LLMRole]*config.LLM{
+		enum.LLMRoleSummary: &llms.Summary,
+		enum.LLMRoleTriage:  &llms.Triage,
+		enum.LLMRoleAgent:   &llms.Agent,
+	} {
+		if err := setupClient(role, cfg); err != nil {
+			return err
+		}
+	}
 
 	g, gCtx := errgroup.WithContext(ctx)
-	// 并发地对所有配置的LLM服务进行连接测试
-	for role, client := range llmClients {
+	// 并发对所有配置的 LLM 服务进行连通性校验
+	for role, cfg := range llmConfigs {
 		g.Go(func() error {
-			reqCtx, cancel := context.WithTimeout(gCtx, 5*time.Second)
+			reqCtx, cancel := context.WithTimeout(gCtx, 10*time.Second)
 			defer cancel()
 
-			// 通过ListModels接口验证服务是否可用
-			if _, err := client.ListModels(reqCtx); err != nil {
-				return fmt.Errorf("LLM服务无法连接 (role: %s, url: %s): %w", role, llmConfigs[role].Url, err)
+			if err := checkLLMModels(reqCtx, cfg.Url, cfg.Auth); err != nil {
+				return fmt.Errorf("LLM服务无法连接 (role: %s, url: %s): %w", role, cfg.Url, err)
 			}
 			return nil
 		})
@@ -268,6 +236,29 @@ func (i *Initializer) initLLM(ctx context.Context) error {
 		llmConfigs,
 	)
 	global.Log.Info("LLM服务初始化成功")
+	return nil
+}
+
+// checkLLMModels 轻量校验 OpenAI 兼容端点的连通性
+func checkLLMModels(ctx context.Context, baseURL, auth string) error {
+	endpoint := strings.TrimRight(baseURL, "/") + "/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if auth != "" {
+		req.Header.Set("Authorization", "Bearer "+auth)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("HTTP状态码异常: %d", resp.StatusCode)
+	}
 	return nil
 }
 

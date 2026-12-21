@@ -1,27 +1,22 @@
 package llm
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
+	"sync/atomic"
 
-	"golang.org/x/sync/errgroup"
-
-	"github.com/sashabaranov/go-openai"
+	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	"github.com/sirupsen/logrus"
-	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/enum"
+	"golang.org/x/sync/errgroup"
 )
-
-type CtxKey string
-
-const DisableThinkingKey CtxKey = "disable_thinking"
 
 var (
 	ErrLLMDown           = errors.New("LLM服务异常或不可用")
@@ -30,135 +25,105 @@ var (
 )
 
 type ChatRequest struct {
-	Role            enum.LLMRole // 指定模型角色以区分不同的任务槽位(Triage/Agent/Summary)
-	SystemPrompt    enum.Prompt
-	Messages        []common.LLMMessage // 包含上下文历史以及当前最新输入/工具反馈
-	Tools           []openai.Tool       // 可选：如果不为空，则启用原生 Tool Calling 工具调用
-	SchemaName      enum.SchemaName     // 可选：如果不为空，则启用 Structured Outputs(结构化输出)
-	Schema          any                 // 对应的 JSON Schema 定义
-	Strict          bool                // Structured Outputs 的严格模式开关(约束Response的`message.content`文本格式, 如json)
-	Temperature     *float32            // LLM热度
-	DisableThinking bool                // 是否在底层API关闭LLM思考过程(thinking模式)
-	MaxRounds       int                 // 自动调用的最大轮数
+	Role            enum.LLMRole       // 指定模型角色以区分不同的任务槽位(Triage/Agent/Summary)
+	Messages        []*schema.Message  // 包含系统提示词、上下文历史以及当前最新输入/工具反馈
+	Tools           []*schema.ToolInfo // 可选：如果不为空，则启用原生 Tool Calling 工具调用
+	SchemaName      enum.SchemaName    // 可选：如果不为空，则启用 Structured Outputs(结构化输出)
+	Schema          any                // 对应的 JSON Schema 定义
+	Strict          bool               // Structured Outputs 的严格模式开关(约束Response的`message.content`文本格式, 如json)
+	Temperature     *float32           // LLM热度
+	DisableThinking bool               // 是否在底层API关闭LLM思考过程(thinking模式)
+	MaxRounds       int                // 自动调用的最大轮数
 }
 
 type Service interface {
-	Chat(ctx context.Context, req *ChatRequest) (*openai.ChatCompletionMessage, error)
-	ChatAuto(ctx context.Context, req *ChatRequest, toolHandler func(context.Context, string, string) (string, error)) ([]common.LLMMessage, error)
+	Chat(ctx context.Context, req *ChatRequest) (*schema.Message, error)
+	ChatAuto(ctx context.Context, req *ChatRequest, toolHandler func(context.Context, string, string) (string, error)) ([]*schema.Message, error)
 }
 
 type client struct {
-	llmClients map[enum.LLMRole]*openai.Client
+	chatModels map[enum.LLMRole]model.ToolCallingChatModel
 	llmConfigs map[enum.LLMRole]*config.LLM
 }
 
-func NewClient(log *logrus.Logger, clients map[enum.LLMRole]*openai.Client, configs map[enum.LLMRole]*config.LLM) Service {
+func NewClient(log *logrus.Logger, chatModels map[enum.LLMRole]model.ToolCallingChatModel, configs map[enum.LLMRole]*config.LLM) Service {
 	return &client{
-		llmClients: clients,
+		chatModels: chatModels,
 		llmConfigs: configs,
 	}
 }
 
-func (c *client) Chat(ctx context.Context, req *ChatRequest) (*openai.ChatCompletionMessage, error) {
-	// O(1) 哈希查找配置
-	llmConfig, ok := c.llmConfigs[req.Role]
-	if !ok {
-		// 容错：没找到对应Role，尝试取任意一个
-		for _, v := range c.llmConfigs {
-			llmConfig = v
-			break
+func (c *client) pickModel(role enum.LLMRole) (model.ToolCallingChatModel, error) {
+	if len(c.llmConfigs) == 0 {
+		return nil, errors.New("未找到LLM配置")
+	}
+	if cm, ok := c.chatModels[role]; ok && cm != nil {
+		return cm, nil
+	}
+	// 容错：没找到对应 Role 的客户端则回退任意可用实例
+	for _, cm := range c.chatModels {
+		if cm != nil {
+			return cm, nil
 		}
-		if llmConfig == nil {
-			return nil, errors.New("未找到LLM配置")
-		}
+	}
+	return nil, errors.New("未找到指定角色的LLM实例")
+}
+
+func (c *client) Chat(ctx context.Context, req *ChatRequest) (*schema.Message, error) {
+	if req == nil || len(req.Messages) == 0 {
+		return nil, errors.New("LLM请求参数或消息不能为空")
 	}
 
-	if req.DisableThinking {
-		ctx = context.WithValue(ctx, DisableThinkingKey, true)
+	chatModel, err := c.pickModel(req.Role)
+	if err != nil {
+		return nil, err
 	}
 
-	messages := make([]openai.ChatCompletionMessage, 0, len(req.Messages)+1)
-	if req.SystemPrompt != "" {
-		messages = append(messages, openai.ChatCompletionMessage{
-			Role:    openai.ChatMessageRoleSystem,
-			Content: string(req.SystemPrompt),
-		})
-	}
-	for _, msg := range req.Messages {
-		messages = append(messages, openai.ChatCompletionMessage{
-			Role:       msg.Role,
-			Content:    msg.Content,
-			ToolCalls:  msg.ToolCalls,
-			ToolCallID: msg.ToolCallID,
-			Name:       msg.Name,
-		})
-	}
-
-	openaiReq := openai.ChatCompletionRequest{
-		Model:    llmConfig.Model,
-		Messages: messages,
+	var opts []model.Option
+	if req.Temperature != nil && *req.Temperature > 0 {
+		opts = append(opts, model.WithTemperature(*req.Temperature))
 	}
 
 	// 装载 Tool Calling
 	if len(req.Tools) > 0 {
-		openaiReq.Tools = req.Tools
+		opts = append(opts, model.WithTools(req.Tools))
 	}
 
-	if temp := cmp.Or(req.Temperature, llmConfig.Temperature); temp != nil && *temp > 0 {
-		openaiReq.Temperature = *temp
+	// 合并扩展字段：单次 WithExtraFields 调用避免多处覆盖
+	extraFields := make(map[string]any, 2)
+	if req.DisableThinking {
+		extraFields["enable_thinking"] = false
 	}
 	// 装载 Structured Outputs
 	if req.SchemaName != "" && req.Schema != nil {
-		var schemaMarshaler json.Marshaler
-		switch s := req.Schema.(type) {
-		case json.Marshaler:
-			schemaMarshaler = s
-		case []byte:
-			schemaMarshaler = jsontext.Value(s)
-		case string:
-			schemaMarshaler = jsontext.Value(s)
-		default:
-			b, err := json.Marshal(req.Schema)
-			if err != nil {
-				return nil, fmt.Errorf("序列化 JSON Schema 失败: %w", err)
-			}
-			schemaMarshaler = jsontext.Value(b)
+		schemaVal, err := toSchemaValue(req.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("序列化 JSON Schema 失败: %w", err)
 		}
-
-		openaiReq.ResponseFormat = &openai.ChatCompletionResponseFormat{
-			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
-			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
-				Name:   string(req.SchemaName),
-				Schema: schemaMarshaler,
-				Strict: req.Strict,
+		extraFields["response_format"] = map[string]any{
+			"type": einoopenai.ChatCompletionResponseFormatTypeJSONSchema,
+			"json_schema": map[string]any{
+				"name":   string(req.SchemaName),
+				"schema": schemaVal,
+				"strict": req.Strict,
 			},
 		}
 	}
-
-	llmClient, ok := c.llmClients[req.Role]
-	if !ok {
-		// 容错：没找到客户端则回退任意可用实例
-		for _, v := range c.llmClients {
-			llmClient = v
-			break
-		}
-		if llmClient == nil {
-			return nil, errors.New("未找到指定角色的LLM实例")
-		}
+	if len(extraFields) > 0 {
+		opts = append(opts, einoopenai.WithExtraFields(extraFields))
 	}
 
-	resp, err := llmClient.CreateChatCompletion(ctx, openaiReq)
+	msg, err := chatModel.Generate(ctx, req.Messages, opts...)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", ErrLLMDown, err)
 	}
-	if len(resp.Choices) == 0 {
+	if msg == nil {
 		return nil, errors.New("LLM返回空结果")
 	}
 
-	msg := resp.Choices[0].Message
 	// 纯工具调用时 Content 为空
 	if msg.Content != "" {
 		// 有些LLM平台在Content内用<think>标签装思维链, 去除
@@ -166,20 +131,24 @@ func (c *client) Chat(ctx context.Context, req *ChatRequest) (*openai.ChatComple
 		msg.Content = filterContent(msg.Content)
 	}
 
-	return &msg, nil
+	return msg, nil
 }
 
-func (c *client) ChatAuto(ctx context.Context, req *ChatRequest, toolHandler func(context.Context, string, string) (string, error)) ([]common.LLMMessage, error) {
+func (c *client) ChatAuto(ctx context.Context, req *ChatRequest, toolHandler func(context.Context, string, string) (string, error)) ([]*schema.Message, error) {
+	if req == nil || len(req.Messages) == 0 {
+		return nil, errors.New("LLM请求参数或消息不能为空")
+	}
+
 	maxRounds := req.MaxRounds
 	if maxRounds <= 0 {
 		maxRounds = 5
 	}
 
 	reqClone := *req
-	reqClone.Messages = make([]common.LLMMessage, len(req.Messages), len(req.Messages)+maxRounds*2)
+	reqClone.Messages = make([]*schema.Message, len(req.Messages), len(req.Messages)+maxRounds*2)
 	copy(reqClone.Messages, req.Messages)
 
-	for i := 0; i < maxRounds; i++ {
+	for range maxRounds {
 		msg, err := c.Chat(ctx, &reqClone)
 		if err != nil {
 			return reqClone.Messages, err
@@ -187,25 +156,17 @@ func (c *client) ChatAuto(ctx context.Context, req *ChatRequest, toolHandler fun
 
 		if len(msg.ToolCalls) == 0 {
 			if msg.Content != "" {
-				reqClone.Messages = append(reqClone.Messages, common.LLMMessage{
-					Role:    openai.ChatMessageRoleAssistant,
-					Content: msg.Content,
-				})
+				reqClone.Messages = append(reqClone.Messages, msg)
 			}
 			return reqClone.Messages, nil
 		}
 
-		reqClone.Messages = append(reqClone.Messages, common.LLMMessage{
-			Role:      openai.ChatMessageRoleAssistant,
-			Content:   msg.Content,
-			ToolCalls: msg.ToolCalls,
-		})
+		reqClone.Messages = append(reqClone.Messages, msg)
 
-		var stop bool
-		var mu sync.Mutex
-		toolMsgs := make([]common.LLMMessage, len(msg.ToolCalls))
+		var stop atomic.Bool
+		toolMsgs := make([]*schema.Message, len(msg.ToolCalls))
 
-		// 并发执行所有 Tool Calling
+		// 并发执行所有 Tool Calling（按索引独立写入，无需互斥锁）
 		g, gCtx := errgroup.WithContext(ctx)
 		for idx, toolCall := range msg.ToolCalls {
 			g.Go(func() error {
@@ -213,25 +174,14 @@ func (c *client) ChatAuto(ctx context.Context, req *ChatRequest, toolHandler fun
 
 				// 业务端要求提前中止循环 (如触发了转人工)
 				if errors.Is(err, ErrStopAuto) {
-					mu.Lock()
-					stop = true
-					mu.Unlock()
+					stop.Store(true)
 					return nil
 				}
 
-				toolMsg := common.LLMMessage{
-					Role:       openai.ChatMessageRoleTool,
-					Content:    result,
-					ToolCallID: toolCall.ID,
-					Name:       toolCall.Function.Name,
-				}
 				if err != nil {
-					toolMsg.Content = fmt.Sprintf("执行出错：%v", err)
+					result = fmt.Sprintf("执行出错：%v", err)
 				}
-
-				mu.Lock()
-				toolMsgs[idx] = toolMsg
-				mu.Unlock()
+				toolMsgs[idx] = schema.ToolMessage(result, toolCall.ID, schema.WithToolName(toolCall.Function.Name))
 				return nil
 			})
 		}
@@ -239,18 +189,35 @@ func (c *client) ChatAuto(ctx context.Context, req *ChatRequest, toolHandler fun
 
 		// 顺序追加合法的工具返回消息
 		for _, tm := range toolMsgs {
-			if tm.ToolCallID != "" {
+			if tm != nil {
 				reqClone.Messages = append(reqClone.Messages, tm)
 			}
 		}
 
 		// 匹配到业务终止指令，携带最新历史直接返回
-		if stop {
+		if stop.Load() {
 			return reqClone.Messages, nil
 		}
 	}
 
 	return reqClone.Messages, ErrMaxRoundsExceeded
+}
+
+func toSchemaValue(raw any) (any, error) {
+	switch s := raw.(type) {
+	case jsontext.Value:
+		return s, nil
+	case []byte:
+		return jsontext.Value(s), nil
+	case string:
+		return jsontext.Value(s), nil
+	default:
+		b, err := json.Marshal(s, json.Deterministic(true))
+		if err != nil {
+			return nil, err
+		}
+		return jsontext.Value(b), nil
+	}
 }
 
 func filterContent(rawAnswer string) string {

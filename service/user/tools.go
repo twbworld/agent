@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/sashabaranov/go-openai"
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
@@ -26,51 +26,35 @@ func getConversationID(ctx context.Context) (uint, bool) {
 	return id, ok
 }
 
-func getToolDefinitions() []openai.Tool {
-	return []openai.Tool{
+func getToolDefinitions() []*schema.ToolInfo {
+	return []*schema.ToolInfo{
 		{
-			Type: openai.ToolTypeFunction,
-			Function: &openai.FunctionDefinition{
-				Name:        string(enum.ToolTransferToHuman),
-				Description: "当用户要求、无法处理、情绪激动或涉及高风险业务时，调用此工具转接人工客服。",
-				Strict:      true,
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"reason": map[string]any{
-							"type": "string",
-							"enum": []string{
-								string(enum.TransferToHuman1),
-								string(enum.TransferToHuman4),
-								string(enum.TransferToHuman5),
-								string(enum.TransferToHuman6),
-							},
-							"description": "转接人工的具体原因",
-						},
+			Name: string(enum.ToolTransferToHuman),
+			Desc: "当用户要求、无法处理、情绪激动或涉及高风险业务时，调用此工具转接人工客服。",
+			ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+				"reason": {
+					Type: schema.String,
+					Desc: "转接人工的具体原因",
+					Enum: []string{
+						string(enum.TransferToHuman1),
+						string(enum.TransferToHuman4),
+						string(enum.TransferToHuman5),
+						string(enum.TransferToHuman6),
 					},
-					"required":             []string{"reason"},
-					"additionalProperties": false,
+					Required: true,
 				},
-			},
+			}),
 		},
 		{
-			Type: openai.ToolTypeFunction,
-			Function: &openai.FunctionDefinition{
-				Name:        string(enum.ToolAddPrivateNote),
-				Description: "添加仅客服可见的待处理事项或重要备注",
-				Strict:      true,
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"note": map[string]any{
-							"type":        "string",
-							"description": "备注信息",
-						},
-					},
-					"required":             []string{"note"},
-					"additionalProperties": false,
+			Name: string(enum.ToolAddPrivateNote),
+			Desc: "添加仅客服可见的待处理事项或重要备注",
+			ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+				"note": {
+					Type:     schema.String,
+					Desc:     "备注信息",
+					Required: true,
 				},
-			},
+			}),
 		},
 	}
 }

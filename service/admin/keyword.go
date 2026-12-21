@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sashabaranov/go-openai"
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
@@ -220,9 +220,8 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 	} else {
 		prompt = enum.PromptQuestionFromContent
 	}
-
 	// 定义符合 Structured Outputs 要求的严格 Schema 约束
-	schema := map[string]any{
+	questionSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"questions": map[string]any{
@@ -239,13 +238,13 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 
 	// 使用结构化输出调用小模型
 	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-		Role:         enum.LLMRoleSummary,
-		SystemPrompt: prompt,
-		Messages: []common.LLMMessage{
-			{Role: openai.ChatMessageRoleUser, Content: req.Context},
+		Role: enum.LLMRoleSummary,
+		Messages: []*schema.Message{
+			schema.SystemMessage(string(prompt)),
+			schema.UserMessage(req.Context),
 		},
 		SchemaName:      enum.SchemaNameGenerateQuestion,
-		Schema:          schema,
+		Schema:          questionSchema,
 		Strict:          true,
 		DisableThinking: true,
 	})

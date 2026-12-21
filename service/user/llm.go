@@ -7,10 +7,12 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
@@ -29,7 +31,7 @@ type LLMService interface {
 
 type llmService struct {
 	alert      serviceCommon.AlertService
-	localTools []openai.Tool
+	localTools []*schema.ToolInfo
 }
 
 func NewLLMService(alert serviceCommon.AlertService) LLMService {
@@ -126,15 +128,13 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 	}
 
 	// 调用小模型,使用结构化输出
-	messages := make([]common.LLMMessage, len(history), len(history)+1)
-	copy(messages, history)
-	messages = append(messages, common.LLMMessage{
-		Role:    openai.ChatMessageRoleUser,
-		Content: finalContent.String(),
-	})
+	messages := make([]*schema.Message, 0, len(history)+2)
+	messages = append(messages, schema.SystemMessage(string(enum.PromptTriage)))
+	messages = append(messages, toSchemaMessages(history)...)
+	messages = append(messages, schema.UserMessage(finalContent.String()))
+
 	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
 		Role:            enum.LLMRoleTriage,
-		SystemPrompt:    enum.PromptTriage,
 		Messages:        messages,
 		SchemaName:      enum.SchemaNameTriage,
 		Schema:          triageSchema,
@@ -179,7 +179,7 @@ func (s *llmService) buildContextPrompt(sender common.Sender) (string, error) {
 	for k := range attrMap {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	var attrBuilder strings.Builder
 	hasContent := false
@@ -252,8 +252,8 @@ func (s *llmService) buildAgentUserPrompt(content string, referenceDocs []dao.Se
 	return sb.String()
 }
 
-// buildMCPTools 获取并装配 MCP 工具定义为 OpenAI Tool 格式，按字母排序以最大化 KV Cache 命中率
-func (s *llmService) buildMCPTools() ([]openai.Tool, map[string]mappedTool) {
+// buildMCPTools 获取并装配 MCP 工具定义为 Eino ToolInfo 格式，按字母排序以最大化 KV Cache 命中率
+func (s *llmService) buildMCPTools() ([]*schema.ToolInfo, map[string]mappedTool) {
 	if global.MCPService == nil {
 		return nil, nil
 	}
@@ -265,16 +265,16 @@ func (s *llmService) buildMCPTools() ([]openai.Tool, map[string]mappedTool) {
 	for cName := range toolMapByClient {
 		clientNames = append(clientNames, cName)
 	}
-	sort.Strings(clientNames)
+	slices.Sort(clientNames)
 
 	mcpToolsMap := make(map[string]mappedTool)
-	var tools []openai.Tool
+	var tools []*schema.ToolInfo
 
 	for _, clientName := range clientNames {
 		clientTools := toolMapByClient[clientName]
 		// 对客户端内的工具名也进行排序
-		sort.Slice(clientTools, func(i, j int) bool {
-			return clientTools[i].Name < clientTools[j].Name
+		slices.SortFunc(clientTools, func(a, b mcp.Tool) int {
+			return cmp.Compare(a.Name, b.Name)
 		})
 
 		for _, tool := range clientTools {
@@ -286,18 +286,27 @@ func (s *llmService) buildMCPTools() ([]openai.Tool, map[string]mappedTool) {
 
 			mcpToolsMap[safeName] = mappedTool{ClientName: clientName, ToolName: tool.Name, Def: tool}
 
-			schema := tool.InputSchema
-			if schema == nil {
-				schema = map[string]any{"type": "object", "properties": map[string]any{}}
+			var params *schema.ParamsOneOf
+			if tool.InputSchema != nil {
+				if b, err := json.Marshal(tool.InputSchema, json.Deterministic(true)); err == nil {
+					js := new(jsonschema.Schema)
+					if err := json.Unmarshal(b, js); err == nil {
+						params = schema.NewParamsOneOfByJSONSchema(js)
+					} else {
+						global.Log.Warnf("[buildMCPTools] 反序列化工具 %s 参数 Schema 失败: %v", safeName, err)
+					}
+				} else {
+					global.Log.Warnf("[buildMCPTools] 序列化工具 %s 参数 Schema 失败: %v", safeName, err)
+				}
+			}
+			if params == nil {
+				params = schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{})
 			}
 
-			tools = append(tools, openai.Tool{
-				Type: openai.ToolTypeFunction,
-				Function: &openai.FunctionDefinition{
-					Name:        safeName,
-					Description: tool.Description,
-					Parameters:  schema,
-				},
+			tools = append(tools, &schema.ToolInfo{
+				Name:        safeName,
+				Desc:        tool.Description,
+				ParamsOneOf: params,
 			})
 		}
 	}
@@ -360,26 +369,24 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 
 	// 装配 MCP 工具与本地内置工具
 	mcpTools, mcpToolsMap := s.buildMCPTools()
-	tools := make([]openai.Tool, 0, len(mcpTools)+len(s.localTools))
+	tools := make([]*schema.ToolInfo, 0, len(mcpTools)+len(s.localTools))
 	tools = append(tools, mcpTools...)
 	tools = append(tools, s.localTools...)
 
 	userPrompt := s.buildAgentUserPrompt(req.Content, referenceDocs, sender)
+	maxRounds := int(*global.Config().Ai.MaxReActRounds)
 
 	// 能够确保后续工具调用的 N 个回合之间始终保持绝对连贯且越来越长的 KV 前缀，实现 100% 缓存命中。
-	currentHistory := make([]common.LLMMessage, len(history), len(history)+1+int(*global.Config().Ai.MaxReActRounds)*2)
-	copy(currentHistory, history)
-	currentHistory = append(currentHistory, common.LLMMessage{
-		Role:    openai.ChatMessageRoleUser,
-		Content: userPrompt,
-	})
+	messages := make([]*schema.Message, 0, len(history)+2+maxRounds*2)
+	messages = append(messages, schema.SystemMessage(string(enum.PromptAgent)))
+	messages = append(messages, toSchemaMessages(history)...)
+	messages = append(messages, schema.UserMessage(userPrompt))
 
 	chatReq := &llm.ChatRequest{
-		Role:         enum.LLMRoleAgent,
-		SystemPrompt: enum.PromptAgent,
-		Messages:     currentHistory,
-		Tools:        tools,
-		MaxRounds:    int(*global.Config().Ai.MaxReActRounds),
+		Role:      enum.LLMRoleAgent,
+		Messages:  messages,
+		Tools:     tools,
+		MaxRounds: maxRounds,
 	}
 
 	var isTransfer bool
@@ -387,9 +394,8 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 
 	global.Log.Debugf("ReAct==========提示词: %s 工具个数: %d", userPrompt, len(tools))
 
-	// 核心修改：利用底层的 ChatAuto 处理自动化 ReAct
+	// 利用底层的 ChatAuto 处理自动化 ReAct
 	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq, func(tCtx context.Context, toolName, arguments string) (string, error) {
-
 		global.Log.Debugf("LLM调用[%s]工具==========参数: %s", toolName, arguments)
 
 		// 拦截转人工操作，发送终止循环指令
@@ -406,12 +412,7 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return s.executeSingleTool(tCtx, toolName, arguments, mcpToolsMap, sender), nil
 	})
 
-	// 抽离中间思考记录
-	var intermediateMsgs []common.LLMMessage
-	originalLen := len(currentHistory)
-	if len(finalMsgs) > originalLen {
-		intermediateMsgs = finalMsgs[originalLen:]
-	}
+	originalLen := len(messages)
 
 	// 处理兜底强制退出
 	if errors.Is(err, llm.ErrMaxRoundsExceeded) {
@@ -419,25 +420,32 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
 			TransferReason:  enum.TransferToHuman5,
-		}, intermediateMsgs, nil
+		}, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), nil
 	} else if err != nil {
-		return nil, intermediateMsgs, fmt.Errorf("调用LLM失败: %w", err)
+		return nil, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), fmt.Errorf("调用LLM失败: %w", err)
 	}
 
 	if isTransfer {
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
 			TransferReason:  transferReason,
-		}, intermediateMsgs, nil
+		}, toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):]), nil
 	}
 
-	// 提取最终回复 (如果循环未超限且没有主动转人工)
+	// 提取最终回复并剥离末尾助手消息，避免与 chat.go 追加逻辑重复写入历史
 	var finalReply string
-	if len(finalMsgs) > 0 {
-		lastMsg := finalMsgs[len(finalMsgs)-1]
-		if lastMsg.Role == openai.ChatMessageRoleAssistant && len(lastMsg.ToolCalls) == 0 {
+	end := len(finalMsgs)
+	if end > originalLen {
+		lastMsg := finalMsgs[end-1]
+		if lastMsg != nil && lastMsg.Role == schema.Assistant && len(lastMsg.ToolCalls) == 0 {
 			finalReply = lastMsg.Content
+			end--
 		}
+	}
+
+	var intermediateMsgs []common.LLMMessage
+	if end > originalLen {
+		intermediateMsgs = toCommonMessages(finalMsgs[originalLen:end])
 	}
 
 	return &common.LLMComplexResponse{
@@ -532,4 +540,87 @@ func (s *llmService) verifyToolResultOwnership(rawResult string, sender common.S
 	}
 
 	return dataUserID == currentUserID
+}
+
+func toSchemaMessages(msgs []common.LLMMessage) []*schema.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	res := make([]*schema.Message, len(msgs))
+	for i, msg := range msgs {
+		sm := &schema.Message{
+			Role:       schema.RoleType(msg.Role),
+			Content:    msg.Content,
+			Name:       msg.Name,
+			ToolCallID: msg.ToolCallID,
+			ToolCalls:  toSchemaToolCalls(msg.ToolCalls),
+		}
+		if sm.Role == schema.Tool {
+			sm.ToolName = msg.Name
+		}
+		res[i] = sm
+	}
+	return res
+}
+
+func toCommonMessages(msgs []*schema.Message) []common.LLMMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	res := make([]common.LLMMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		name := msg.Name
+		if msg.Role == schema.Tool {
+			name = cmp.Or(msg.ToolName, msg.Name)
+		}
+		res = append(res, common.LLMMessage{
+			Role:       string(msg.Role),
+			Content:    msg.Content,
+			ToolCalls:  toOpenAIToolCalls(msg.ToolCalls),
+			ToolCallID: msg.ToolCallID,
+			Name:       name,
+		})
+	}
+	return res
+}
+
+func toSchemaToolCalls(calls []openai.ToolCall) []schema.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	res := make([]schema.ToolCall, len(calls))
+	for i, tc := range calls {
+		res[i] = schema.ToolCall{
+			Index: tc.Index,
+			ID:    tc.ID,
+			Type:  string(tc.Type),
+			Function: schema.FunctionCall{
+				Name:      tc.Function.Name,
+				Arguments: tc.Function.Arguments,
+			},
+		}
+	}
+	return res
+}
+
+func toOpenAIToolCalls(calls []schema.ToolCall) []openai.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	res := make([]openai.ToolCall, len(calls))
+	for i, tc := range calls {
+		res[i] = openai.ToolCall{
+			Index: tc.Index,
+			ID:    tc.ID,
+			Type:  openai.ToolType(tc.Type),
+			Function: openai.FunctionCall{
+				Name:      tc.Function.Name,
+				Arguments: tc.Function.Arguments,
+			},
+		}
+	}
+	return res
 }

@@ -105,6 +105,11 @@ const (
 1. 自然、口语化，符合真实提问习惯。
 2. 直击核心意图，便于向量语义匹配。`
 
+	PromptQueryRewrite Prompt = `分析输入的“用户提问”文本，去除口语化冗余，提炼核心业务意图，生成2个便于向量语义检索的标准化问法。
+要求：
+1. 忠实原意，严禁臆造商品、订单或政策信息。
+2. 语言与输入一致，直击核心诉求。`
+
 	PromptTriage Prompt = `你是商城AI客服的智能分诊台。请分析用户最新输入，结合“上下文信息”与“可能相关的问题”（如果有），判断真实意图、情绪及紧急程度。`
 
 	PromptAgent Prompt = `你是面向商城用户的AI客服，只回答业务相关问题。
@@ -143,6 +148,7 @@ type SchemaName string
 const (
 	SchemaNameTriage           SchemaName = "TriageResult"
 	SchemaNameGenerateQuestion SchemaName = "GenerateQuestionResponse"
+	SchemaNameRewriteQueries   SchemaName = "RewriteQueriesResponse"
 )
 
 // 虚拟调度工具名称

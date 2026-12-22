@@ -399,6 +399,9 @@ func handleConfig(c *config.Config) {
 	if c.Ai.VectorSearchMinSimilarity == 0 {
 		c.Ai.VectorSearchMinSimilarity = 0.6
 	}
+	c.Ai.VectorMultiQueryEnabled = cmp.Or(c.Ai.VectorMultiQueryEnabled, new(true))
+	c.Ai.VectorMultiQueryMaxQueries = cmp.Or(c.Ai.VectorMultiQueryMaxQueries, new(3))
+	c.Ai.VectorRewriteTimeout = cmp.Or(c.Ai.VectorRewriteTimeout, new(int64(3)))
 	c.Ai.TriageContextQuestions = cmp.Or(c.Ai.TriageContextQuestions, new(uint(2)))
 	c.Ai.TriageMaxHistoryRounds = cmp.Or(c.Ai.TriageMaxHistoryRounds, new(uint(2)))
 	c.Ai.TransferGracePeriod = cmp.Or(c.Ai.TransferGracePeriod, new(int64(5)))

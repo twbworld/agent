@@ -114,6 +114,12 @@ type Ai struct {
 	VectorSimilarityThreshold float32 `mapstructure:"vector_similarity_threshold" json:"vector_similarity_threshold" yaml:"vector_similarity_threshold"`
 	// 向量搜索结果的最低相似度阈值(0-1), 高于此阈值才作为LLM的参考
 	VectorSearchMinSimilarity float32 `mapstructure:"vector_search_min_similarity" json:"vector_search_min_similarity" yaml:"vector_search_min_similarity"`
+	// 是否启用多查询改写以增强语义检索召回率(默认true，依赖轻量LLM角色)
+	VectorMultiQueryEnabled *bool `mapstructure:"vector_multi_query_enabled" json:"vector_multi_query_enabled" yaml:"vector_multi_query_enabled"`
+	// 多查询改写最大子查询数(含原始query，默认3)
+	VectorMultiQueryMaxQueries *int `mapstructure:"vector_multi_query_max_queries" json:"vector_multi_query_max_queries" yaml:"vector_multi_query_max_queries"`
+	// 多查询改写阶段独立超时时间(秒)(默认3，超时平滑降级为原始query检索)
+	VectorRewriteTimeout *int64 `mapstructure:"vector_rewrite_timeout" json:"vector_rewrite_timeout" yaml:"vector_rewrite_timeout"`
 	// 为分诊台提供向量搜索结果作为上下文时，取最相关的前N个问题(预设回复)
 	TriageContextQuestions *uint `mapstructure:"triage_context_questions" json:"triage_context_questions" yaml:"triage_context_questions"`
 	// 分诊台获取的最大历史消息数量(轮数)(默认2)(Env: AI_TRIAGE_MAX_HISTORY_ROUNDS)

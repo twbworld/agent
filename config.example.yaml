@@ -110,6 +110,12 @@ ai:
   vector_similarity_threshold: 0.85
   # 向量搜索结果的最低相似度阈值(0-1), 高于此阈值才作为LLM的参考
   vector_search_min_similarity: 0.6
+  # 是否启用多查询改写以增强语义检索召回率(默认true，依赖轻量LLM角色)
+  vector_multi_query_enabled: true
+  # 多查询改写最大子查询数(含原始query，默认3)
+  vector_multi_query_max_queries: 3
+  # 多查询改写阶段独立超时时间(秒)(默认3，超时平滑降级为原始query检索)
+  vector_rewrite_timeout: 3
   # 为分诊台提供向量搜索结果作为上下文时，取最相关的前N个问题(预设回复)
   triage_context_questions: 2
   # 人工模式宽限期(秒); 当一个会话被人工客服处理后，在该宽限期内，AI不会主动介入。宽限期过后，AI会重新接管会话。

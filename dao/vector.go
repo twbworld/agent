@@ -139,8 +139,8 @@ func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, err
 	return global.VectorDB.DeleteByIDs(ctx, enum.VectorCollectionName, staleIDs)
 }
 
-// Search 根据查询文本从向量数据库中获取最相似的内容
-func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreThreshold float32) ([]SearchResult, error) {
+// Retriever 构造绑定默认集合与阈值参数的 Eino Retriever 组件
+func (d *VectorDB) Retriever(ctx context.Context, limit int64, scoreThreshold float32) (einoretriever.Retriever, error) {
 	if global.VectorDB == nil || global.EmbeddingService == nil {
 		return nil, sql.ErrNoRows
 	}
@@ -153,21 +153,88 @@ func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreT
 	}
 
 	threshold := float64(scoreThreshold)
-	ret, err := global.VectorDB.Retriever(ctx, vector.RetrieverConfig{
+	return global.VectorDB.Retriever(ctx, vector.RetrieverConfig{
 		Collection:     enum.VectorCollectionName,
 		Embedder:       global.EmbeddingService,
 		TopK:           int(limit),
 		ScoreThreshold: new(threshold),
 	})
+}
+
+// ExtractSourceID 从文档元数据中兼容提取业务 source_id
+func ExtractSourceID(meta map[string]any) int64 {
+	if len(meta) == 0 {
+		return 0
+	}
+	switch v := meta[VectorMetadataKeySourceID].(type) {
+	case float64:
+		return int64(v)
+	case int:
+		return int64(v)
+	case int64:
+		return v
+	default:
+		return 0
+	}
+}
+
+// ParseDocuments 将 Eino Document 列表统一转换为业务 SearchResult 切片
+func (d *VectorDB) ParseDocuments(docs []*schema.Document) ([]SearchResult, error) {
+	if len(docs) == 0 {
+		return nil, sql.ErrNoRows
+	}
+
+	results := make([]SearchResult, 0, len(docs))
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		answer, _ := doc.MetaData[VectorMetadataKeyAnswer].(string)
+		if answer == "" {
+			if global.Log != nil {
+				global.Log.Warnf("无法从元数据中解析回答: %v", doc.MetaData)
+			}
+			continue
+		}
+		question, _ := doc.MetaData[VectorMetadataKeyQuestion].(string)
+		question = cmp.Or(question, doc.Content)
+
+		results = append(results, SearchResult{
+			Question:   question,
+			Answer:     answer,
+			Similarity: float32(doc.Score()),
+			SourceID:   ExtractSourceID(doc.MetaData),
+		})
+	}
+
+	if len(results) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return results, nil
+}
+
+// Search 根据查询文本从向量数据库中获取最相似的内容
+func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreThreshold float32) ([]SearchResult, error) {
+	ret, err := d.Retriever(ctx, limit, scoreThreshold)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("初始化向量检索器失败: %w", err)
+	}
+
+	if limit <= 0 {
+		limit = 1
+	}
+	if scoreThreshold <= 0 {
+		scoreThreshold = 0.1
 	}
 
 	docs, err := ret.Retrieve(
 		ctx,
 		query,
 		einoretriever.WithTopK(int(limit)),
-		einoretriever.WithScoreThreshold(threshold),
+		einoretriever.WithScoreThreshold(float64(scoreThreshold)),
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -176,51 +243,7 @@ func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreT
 		return nil, fmt.Errorf("在向量数据库中查询失败: %w", err)
 	}
 
-	if len(docs) == 0 {
-		return nil, sql.ErrNoRows
-	}
-
-	// 解析 Eino Document 元数据并组装检索结果
-	results := make([]SearchResult, 0, len(docs))
-	for _, doc := range docs {
-		if doc == nil {
-			continue
-		}
-		answer, _ := doc.MetaData[VectorMetadataKeyAnswer].(string)
-		question, _ := doc.MetaData[VectorMetadataKeyQuestion].(string)
-		question = cmp.Or(question, doc.Content)
-
-		// 兼容不同后端驱动反序列化出来的数值类型
-		var sourceID int64
-		switch v := doc.MetaData[VectorMetadataKeySourceID].(type) {
-		case float64:
-			sourceID = int64(v)
-		case int:
-			sourceID = int64(v)
-		case int64:
-			sourceID = v
-		}
-
-		if answer == "" {
-			if global.Log != nil {
-				global.Log.Warnf("无法从元数据中解析回答: %v", doc.MetaData)
-			}
-			continue
-		}
-
-		results = append(results, SearchResult{
-			Question:   question,
-			Answer:     answer,
-			Similarity: float32(doc.Score()),
-			SourceID:   sourceID,
-		})
-	}
-
-	if len(results) == 0 {
-		return nil, sql.ErrNoRows
-	}
-
-	return results, nil
+	return d.ParseDocuments(docs)
 }
 
 // DeleteByIDs 根据ID列表批量删除向量数据

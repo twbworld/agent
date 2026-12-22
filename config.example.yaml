@@ -114,6 +114,16 @@ ai:
   triage_context_questions: 2
   # 人工模式宽限期(秒); 当一个会话被人工客服处理后，在该宽限期内，AI不会主动介入。宽限期过后，AI会重新接管会话。
   human_mode_grace_period: 900
+  # 是否启用长对话自动摘要压缩(默认true，关闭则退回按 chat_max_history_rounds 硬截断)
+  summarization_enabled: true
+  # 触发对话历史摘要压缩的 Token 阈值(默认16000)
+  summarization_trigger_tokens: 16000
+  # 触发对话历史摘要压缩的消息条数阈值(默认20)
+  summarization_trigger_messages: 20
+  # 工具单次返回触发截断卸载的字符阈值(默认4096，<=0 关闭)
+  reduction_max_tool_result_length: 4096
+  # 触发历史工具调用与结果清理的总 Token 阈值(默认12000，<=0 关闭)
+  reduction_clear_tokens: 12000
   # 用于触发转人工的关键词列表
   transfer_keywords:
     - 人工

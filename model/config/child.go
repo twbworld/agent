@@ -140,6 +140,16 @@ type Ai struct {
 	TransferMsgCooldown int64 `mapstructure:"transfer_msg_cooldown" json:"transfer_msg_cooldown" yaml:"transfer_msg_cooldown"`
 	// 用于触发转人工的关键词列表
 	TransferKeywords []string `mapstructure:"transfer_keywords" json:"transfer_keywords" yaml:"transfer_keywords"`
+	// 是否启用对话历史自动摘要压缩(默认true)
+	SummarizationEnabled *bool `mapstructure:"summarization_enabled" json:"summarization_enabled" yaml:"summarization_enabled"`
+	// 触发对话历史摘要压缩的 Token 阈值(默认16000)
+	SummarizationTriggerTokens *int `mapstructure:"summarization_trigger_tokens" json:"summarization_trigger_tokens" yaml:"summarization_trigger_tokens"`
+	// 触发对话历史摘要压缩的消息条数阈值(默认20)
+	SummarizationTriggerMessages *int `mapstructure:"summarization_trigger_messages" json:"summarization_trigger_messages" yaml:"summarization_trigger_messages"`
+	// 工具单次返回触发截断卸载的字符阈值(默认4096, <=0 表示跳过单次截断)
+	ReductionMaxToolResultLength *int `mapstructure:"reduction_max_tool_result_length" json:"reduction_max_tool_result_length" yaml:"reduction_max_tool_result_length"`
+	// 触发历史工具调用与结果清理的总 Token 阈值(默认12000, <=0 表示跳过历史清理)
+	ReductionClearTokens *int `mapstructure:"reduction_clear_tokens" json:"reduction_clear_tokens" yaml:"reduction_clear_tokens"`
 }
 
 type Chatwoot struct {

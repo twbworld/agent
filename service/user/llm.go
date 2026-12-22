@@ -19,7 +19,14 @@ import (
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	serviceCommon "github.com/twbworld/agent/service/common"
+
+	"github.com/cloudwego/eino/adk/filesystem"
+	"github.com/cloudwego/eino/adk/middlewares/reduction"
+	"github.com/cloudwego/eino/adk/middlewares/summarization"
+	"sync"
 )
+
+var setADKLangOnce sync.Once
 
 type LLMService interface {
 	Triage(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
@@ -35,6 +42,9 @@ type llmService struct {
 }
 
 func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, tools ToolManager) LLMService {
+	setADKLangOnce.Do(func() {
+		adk.SetLanguage(adk.LanguageChinese)
+	})
 	triageParser := schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
 		ParseFrom: schema.MessageParseFromContent,
 	})
@@ -166,12 +176,21 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, fmt.Errorf("获取Agent模型实例失败: %w", err)
 	}
 
-	// 装配本地+MCP工具，并挂载参数防注入、结果截断、异常兜底等工具中间件
+	// 装配本地+MCP工具；若启用 reduction 截断，额外挂载基于单次请求内存后端的只读 read_file 工具
 	tools, err := s.tools.BuildAgentTools(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("装配工具列表失败: %w", err)
 	}
-	tnCfg := s.tools.BuildToolsNodeConfig(ctx, tools, sender)
+
+	reductionMW, memBackend := s.buildReductionMiddleware(ctx)
+	if reductionMW != nil && memBackend != nil {
+		maxReadRunes := 8192
+		if cfg := global.Config(); cfg != nil && cfg.Ai.ReductionMaxToolResultLength != nil && *cfg.Ai.ReductionMaxToolResultLength > 0 {
+			maxReadRunes = max(maxReadRunes, *cfg.Ai.ReductionMaxToolResultLength*2)
+		}
+		tools = append(tools, s.tools.NewReadFileTool(memBackend, maxReadRunes))
+	}
+	tnCfg := s.tools.BuildToolsNodeConfig(ctx, tools)
 
 	// 最大循环轮数
 	maxRounds := 5
@@ -191,11 +210,21 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, fmt.Errorf("格式化Agent提示词失败: %w", err)
 	}
 
-	// 3. 配置高可用中间件与容灾策略
-	// 用于修复的中间件：若历史记录里残留“模型调用了工具但没收到结果”的半截记录（如并发中断），会自动补全一条 tool 消息，防止大模型接口直接报错
+	// 3. 配置高可用中间件与上下文治理链路
+	// 挂载顺序：patchMW(修补悬空工具调用) -> reductionMW(工具截断/清理) -> securityMW(参数防注入与完整JSON越权校验) -> summarizationMW(长对话摘要)
 	patchMW, err := patchtoolcalls.New(ctx, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("初始化PatchToolCalls中间件失败: %w", err)
+	}
+
+	handlers := make([]adk.ChatModelAgentMiddleware, 0, 4)
+	handlers = append(handlers, patchMW)
+	if reductionMW != nil {
+		handlers = append(handlers, reductionMW)
+	}
+	handlers = append(handlers, s.tools.BuildSecurityMiddleware(ctx, tools, sender))
+	if summaryMW := s.buildSummarizationMiddleware(ctx); summaryMW != nil {
+		handlers = append(handlers, summaryMW)
 	}
 
 	// 故障转移（Failover）：主模型彻底不可用时，按优先级依次切换备选模型
@@ -238,7 +267,7 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 			},
 		},
 		MaxIterations: maxRounds,
-		Handlers:      []adk.ChatModelAgentMiddleware{patchMW},
+		Handlers:      handlers,
 		// 单次同模型重试策略：瞬时报错或模型抽风返回空内容时，最多重试 2 次
 		ModelRetryConfig: &adk.ModelRetryConfig{
 			MaxRetries: 2,
@@ -402,4 +431,132 @@ func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
 		}
 	}
 	return res
+}
+func (s *llmService) buildReductionMiddleware(ctx context.Context) (adk.ChatModelAgentMiddleware, filesystem.Backend) {
+	maxLengthForTrunc := 4096
+	maxTokensForClear := 12000
+	if cfg := global.Config(); cfg != nil {
+		if cfg.Ai.ReductionMaxToolResultLength != nil {
+			maxLengthForTrunc = *cfg.Ai.ReductionMaxToolResultLength
+		}
+		if cfg.Ai.ReductionClearTokens != nil {
+			maxTokensForClear = *cfg.Ai.ReductionClearTokens
+		}
+	}
+
+	skipTrunc := maxLengthForTrunc <= 0
+	skipClear := maxTokensForClear <= 0
+	if skipTrunc && skipClear {
+		return nil, nil
+	}
+
+	var memBackend filesystem.Backend
+	if !skipTrunc {
+		memBackend = filesystem.NewInMemoryBackend()
+	}
+
+	excludeTools := []string{
+		readFileToolName,
+		string(enum.ToolTransferToHuman),
+		string(enum.ToolAddPrivateNote),
+	}
+
+	mw, err := reduction.New(ctx, &reduction.Config{
+		Backend:                   memBackend,
+		ReadFileToolName:          readFileToolName,
+		SkipTruncation:            skipTrunc,
+		MaxLengthForTrunc:         maxLengthForTrunc,
+		TruncExcludeTools:         excludeTools,
+		SkipClear:                 skipClear,
+		MaxTokensForClear:         int64(maxTokensForClear),
+		ClearRetentionSuffixLimit: 2,
+		ClearAtLeastTokens:        1000,
+		ClearExcludeTools:         excludeTools,
+	})
+	if err != nil {
+		if global.Log != nil {
+			global.Log.Warnf("初始化 ADK reduction 中间件失败，已降级跳过: %v", err)
+		}
+		return nil, nil
+	}
+	return mw, memBackend
+}
+
+func (s *llmService) buildSummarizationMiddleware(ctx context.Context) adk.ChatModelAgentMiddleware {
+	cfg := global.Config()
+	if cfg == nil || cfg.Ai.SummarizationEnabled == nil || !*cfg.Ai.SummarizationEnabled || global.LLMService == nil {
+		return nil
+	}
+
+	summaryModel, err := global.LLMService.ChatModel(enum.LLMRoleSummary)
+	if err != nil || summaryModel == nil {
+		if global.Log != nil {
+			global.Log.Warnf("获取摘要模型(LLMRoleSummary)失败，已跳过自动摘要中间件: %v", err)
+		}
+		return nil
+	}
+
+	triggerTokens := 16000
+	triggerMessages := 20
+	if cfg.Ai.SummarizationTriggerTokens != nil && *cfg.Ai.SummarizationTriggerTokens > 0 {
+		triggerTokens = *cfg.Ai.SummarizationTriggerTokens
+	}
+	if cfg.Ai.SummarizationTriggerMessages != nil && *cfg.Ai.SummarizationTriggerMessages > 0 {
+		triggerMessages = *cfg.Ai.SummarizationTriggerMessages
+	}
+
+	// 不覆盖 UserInstruction 与 Finalize，沿用 ADK 内建中文摘要指令及默认的近期用户原话回填后处理
+	sumCfg := &summarization.Config{
+		Model:        summaryModel,
+		ModelOptions: []model.Option{llm.WithDisableThinking()},
+		Trigger: &summarization.TriggerCondition{
+			ContextTokens:   triggerTokens,
+			ContextMessages: triggerMessages,
+		},
+		Retry: &summarization.RetryConfig{
+			MaxRetries: new(1),
+			ShouldRetry: func(ctx context.Context, _ *schema.Message, err error) bool {
+				return err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled)
+			},
+		},
+		Callback: func(_ context.Context, before, after adk.ChatModelAgentState) error {
+			if global.Log != nil {
+				global.Log.Debugf("对话历史摘要压缩完成: messages %d -> %d", len(before.Messages), len(after.Messages))
+			}
+			return nil
+		},
+	}
+
+	if failovers := global.LLMService.FailoverModels(enum.LLMRoleSummary); len(failovers) > 0 {
+		sumCfg.Failover = &summarization.FailoverConfig{
+			MaxRetries: new(len(failovers)),
+			ShouldFailover: func(ctx context.Context, _ *schema.Message, err error) bool {
+				return err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled)
+			},
+			GetFailoverModel: func(_ context.Context, fctx *summarization.FailoverContext) (model.BaseModel[*schema.Message], []*schema.Message, error) {
+				idx := fctx.Attempt - 1
+				if idx < 0 || idx >= len(failovers) {
+					return nil, nil, fctx.LastErr
+				}
+				inputMsgs := make([]*schema.Message, 0, len(fctx.OriginalMessages)+2)
+				if fctx.SystemInstruction != nil {
+					inputMsgs = append(inputMsgs, fctx.SystemInstruction)
+				}
+				inputMsgs = append(inputMsgs, fctx.OriginalMessages...)
+				if fctx.UserInstruction != nil {
+					inputMsgs = append(inputMsgs, fctx.UserInstruction)
+				}
+				return failovers[idx], inputMsgs, nil
+			},
+		}
+	}
+
+	mw, err := summarization.New(ctx, sumCfg)
+	if err != nil {
+		if global.Log != nil {
+			global.Log.Warnf("初始化 ADK summarization 中间件失败，已降级跳过: %v", err)
+		}
+		return nil
+	}
+	return mw
 }

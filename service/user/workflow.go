@@ -14,6 +14,7 @@ import (
 	"github.com/twbworld/agent/internal/embedding"
 	"github.com/twbworld/agent/internal/llm"
 	"github.com/twbworld/agent/model/common"
+	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/enum"
 )
 
@@ -246,8 +247,8 @@ func (s *chatService) runPrepareContextNode(ctx context.Context, in map[string]a
 		}, nil
 	}
 
-	// 历史消息轮数修剪
-	if cfg != nil && cfg.Ai.ChatMaxHistoryRounds != nil && *cfg.Ai.ChatMaxHistoryRounds > 0 {
+	// 未启用自动摘要时，沿用按轮次硬截断作为兜底保护；启用后保留完整历史交由 ADK summarization 中间件治理
+	if !s.isSummarizationEnabled(cfg) && cfg != nil && cfg.Ai.ChatMaxHistoryRounds != nil && *cfg.Ai.ChatMaxHistoryRounds > 0 {
 		history = s.trimHistory(history, int(*cfg.Ai.ChatMaxHistoryRounds))
 	}
 
@@ -494,4 +495,11 @@ func (s *chatService) isLLMEnabled() bool {
 		return s.llmAvailable()
 	}
 	return global.LLMService != nil
+}
+
+func (s *chatService) isSummarizationEnabled(cfg *config.Config) bool {
+	if !s.isLLMEnabled() || cfg == nil || cfg.Ai.SummarizationEnabled == nil {
+		return false
+	}
+	return *cfg.Ai.SummarizationEnabled
 }

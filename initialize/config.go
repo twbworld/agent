@@ -415,6 +415,11 @@ func handleConfig(c *config.Config) {
 	if c.Ai.TransferMsgCooldown == 0 {
 		c.Ai.TransferMsgCooldown = 300
 	}
+	c.Ai.SummarizationEnabled = cmp.Or(c.Ai.SummarizationEnabled, new(true))
+	c.Ai.SummarizationTriggerTokens = cmp.Or(c.Ai.SummarizationTriggerTokens, new(16000))
+	c.Ai.SummarizationTriggerMessages = cmp.Or(c.Ai.SummarizationTriggerMessages, new(20))
+	c.Ai.ReductionMaxToolResultLength = cmp.Or(c.Ai.ReductionMaxToolResultLength, new(4096))
+	c.Ai.ReductionClearTokens = cmp.Or(c.Ai.ReductionClearTokens, new(12000))
 	if c.Chatwoot.Teams.PreSalesID == 0 {
 		c.Chatwoot.Teams.PreSalesID = 0
 	}

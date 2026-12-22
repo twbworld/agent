@@ -5,47 +5,32 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/sashabaranov/go-openai"
+	einoembedding "github.com/cloudwego/eino/components/embedding"
 )
 
 var ErrEmbeddingDown = errors.New("Embedding向量化服务异常或不可用")
 
-type client struct {
-	openAIClient *openai.Client
-	modelName    string
-}
-
+// Service 内嵌 Eino 标准 Embedder 接口，可直接注入 Indexer / Retriever 等组件
 type Service interface {
-	// 批量将多个文本转换为向量
-	CreateEmbeddings(ctx context.Context, texts []string) ([][]float32, error)
+	einoembedding.Embedder
 }
 
-func NewClient(openAIClient *openai.Client, modelName string) Service {
-	if openAIClient == nil || modelName == "" {
-		return &client{}
-	}
+type client struct {
+	embedder einoembedding.Embedder
+}
 
+func NewClient(embedder einoembedding.Embedder) Service {
 	return &client{
-		openAIClient: openAIClient,
-		modelName:    modelName,
+		embedder: embedder,
 	}
 }
 
-func (c *client) CreateEmbeddings(ctx context.Context, texts []string) ([][]float32, error) {
-	if c.openAIClient == nil {
-		return nil, nil // 向量化服务未启用，静默返回
+func (c *client) EmbedStrings(ctx context.Context, texts []string, opts ...einoembedding.Option) ([][]float64, error) {
+	if c.embedder == nil || len(texts) == 0 {
+		return nil, nil // 向量化服务未启用或输入为空，静默返回
 	}
 
-	if len(texts) == 0 {
-		return nil, nil
-	}
-
-	req := openai.EmbeddingRequest{
-		Input: texts,
-		Model: openai.EmbeddingModel(c.modelName),
-	}
-
-	resp, err := c.openAIClient.CreateEmbeddings(ctx, req)
+	vectors, err := c.embedder.EmbedStrings(ctx, texts, opts...)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, err
@@ -53,14 +38,9 @@ func (c *client) CreateEmbeddings(ctx context.Context, texts []string) ([][]floa
 		return nil, fmt.Errorf("%w: %w", ErrEmbeddingDown, err)
 	}
 
-	if len(resp.Data) != len(texts) {
-		return nil, fmt.Errorf("向量数据不匹配: expected %d, got %d", len(texts), len(resp.Data))
+	if len(vectors) != len(texts) {
+		return nil, fmt.Errorf("向量数据不匹配: expected %d, got %d", len(texts), len(vectors))
 	}
 
-	embeddings := make([][]float32, len(resp.Data))
-	for i, data := range resp.Data {
-		embeddings[i] = data.Embedding
-	}
-
-	return embeddings, nil
+	return vectors, nil
 }

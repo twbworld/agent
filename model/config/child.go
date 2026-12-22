@@ -69,7 +69,9 @@ type Database struct {
 }
 
 type VectorDB struct {
-	// 服务地址(Qdrant或Chroma)
+	// 向量数据库类型 (默认 qdrant，可扩展 milvus/redis/es)
+	Type enum.VectorDBType `mapstructure:"type" json:"type" yaml:"type"`
+	// 服务地址
 	Url string `mapstructure:"url" json:"url" yaml:"url"`
 	// 认证Token
 	Auth string `mapstructure:"auth" json:"auth" yaml:"auth"`
@@ -89,6 +91,8 @@ type LLM struct {
 
 type LLMEmbedding struct {
 	modelConfig `mapstructure:",squash"`
+	// 向量维度 (可选；指定后用于建库维度及支持动态维度的模型如 text-embedding-3，留空则自动探测)
+	Dimensions *int `mapstructure:"dimensions" json:"dimensions,omitempty" yaml:"dimensions,omitempty"`
 	// (秒)后台批量处理场景的超时时间
 	BatchTimeout int64 `mapstructure:"batch_timeout" json:"batch_timeout" yaml:"batch_timeout"`
 }

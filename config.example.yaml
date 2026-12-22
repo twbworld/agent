@@ -50,7 +50,9 @@ redis:
 #   mysql_password: ""
 # 向量数据库配置
 vector_db:
-  # 服务地址(Qdrant或Chroma)
+  # 向量数据库类型 (默认 qdrant，后续可扩展 milvus/redis/es)
+  type: qdrant
+  # 服务地址
   url: http://127.0.0.1:6334
   # 认证Token
   auth: ""
@@ -86,6 +88,8 @@ llm_embedding:
   model: qwen3-embedding:latest
   # LLM模型秘钥
   auth: ""
+  # 向量维度 (可选，不填则自动探测)
+  # dimensions: 1024
   # (秒)单个字符串向量化场景的超时时间
   timeout: 5
   # (秒)后台批量处理场景的超时时间

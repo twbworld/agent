@@ -363,6 +363,7 @@ func handleConfig(c *config.Config) {
 	if c.Redis.HistoryLockExpiry == 0 {
 		c.Redis.HistoryLockExpiry = 10
 	}
+	c.VectorDB.Type = cmp.Or(c.VectorDB.Type, enum.VectorDBQdrant)
 	c.Chatwoot.Url = cmp.Or(c.Chatwoot.Url, "http://127.0.0.1:3000")
 	c.Chatwoot.FrontendUrl = cmp.Or(c.Chatwoot.FrontendUrl, c.Chatwoot.Url)
 	if c.Chatwoot.AccountId == 0 {
@@ -460,6 +461,7 @@ func bindEnvOverrides(v *viper.Viper) {
 		"auth.keyword_token",
 		"telegram.id",
 		"telegram.token",
+		"vector_db.type",
 		"vector_db.url",
 		"vector_db.auth",
 		"llm.summary.url",
@@ -474,6 +476,7 @@ func bindEnvOverrides(v *viper.Viper) {
 		"llm_embedding.url",
 		"llm_embedding.model",
 		"llm_embedding.auth",
+		"llm_embedding.dimensions",
 		"storage.endpoint",
 		"storage.access_key_id",
 		"storage.access_key_secret",

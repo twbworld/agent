@@ -9,11 +9,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
 	"github.com/twbworld/agent/internal/redis"
-	"github.com/twbworld/agent/internal/vector"
 	"github.com/twbworld/agent/model/enum"
 	"golang.org/x/sync/errgroup"
 )
@@ -162,20 +162,26 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 		}
 	}
 
-	var documentsForVectorDB []vector.Document
-	if len(semanticRules) > 0 && global.VectorDB != nil {
-		var err error
-		documentsForVectorDB, err = m.generateVectorDocs(ctx, semanticRules)
-		if err != nil {
-			return err
+	var documentsForVectorDB []*schema.Document
+	if len(semanticRules) > 0 {
+		if global.VectorDB != nil && global.EmbeddingService != nil {
+			documentsForVectorDB = m.buildVectorDocs(semanticRules)
+		} else {
+			global.Log.Debugln("向量化或向量数据库服务未启用，跳过生成向量文档")
 		}
 	}
 
 	var wg errgroup.Group
-	// 并发更新向量数据库
+	// 并发更新向量数据库（由 Eino Indexer 分批完成向量化与写入）
 	if len(documentsForVectorDB) > 0 {
 		wg.Go(func() error {
-			if _, err := dao.App.VectorDB.BatchUpsert(ctx, documentsForVectorDB); err != nil {
+			upsertCtx := ctx
+			if timeout := global.Config().LLMEmbedding.BatchTimeout; timeout > 0 {
+				var cancel context.CancelFunc
+				upsertCtx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+				defer cancel()
+			}
+			if _, err := dao.App.VectorDB.BatchUpsert(upsertCtx, documentsForVectorDB); err != nil {
 				return fmt.Errorf("精准更新向量数据库失败: %w", err)
 			}
 			global.Log.Debugf("成功精准更新 %d 条规则到向量数据库", len(documentsForVectorDB))
@@ -200,55 +206,25 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 	return wg.Wait()
 }
 
-// generateVectorDocs 为语义规则生成向量文档。
-func (m *Manager) generateVectorDocs(ctx context.Context, rules []chatwoot.CannedResponse) ([]vector.Document, error) {
-	if global.EmbeddingService == nil || global.VectorDB == nil {
-		global.Log.Debugln("向量化或向量数据库服务未启用，跳过生成向量文档")
-		return nil, nil
-	}
-
-	type semanticJob struct {
-		resp     chatwoot.CannedResponse
-		question string
-	}
-
-	validJobs := make([]semanticJob, 0, len(rules))
+// buildVectorDocs 将语义规则转换为 Eino 标准文档
+func (m *Manager) buildVectorDocs(rules []chatwoot.CannedResponse) []*schema.Document {
+	documents := make([]*schema.Document, 0, len(rules))
 	for _, resp := range rules {
 		_, question := m.parseShortCode(resp.ShortCode)
-		if question = strings.TrimSpace(question); question != "" {
-			validJobs = append(validJobs, semanticJob{resp: resp, question: question})
+		if question = strings.TrimSpace(question); question == "" {
+			continue
 		}
-	}
-
-	if len(validJobs) == 0 {
-		return nil, nil
-	}
-
-	questionsToEmbed := make([]string, len(validJobs))
-	for i, job := range validJobs {
-		questionsToEmbed[i] = job.question
-	}
-
-	embedCtx, cancel := context.WithTimeout(ctx, time.Duration(global.Config().LLMEmbedding.BatchTimeout)*time.Second)
-	defer cancel()
-	embeddings, err := global.EmbeddingService.CreateEmbeddings(embedCtx, questionsToEmbed)
-	if err != nil {
-		return nil, fmt.Errorf("批量创建向量失败: %w", err)
-	}
-
-	documents := make([]vector.Document, 0, len(validJobs))
-	for i, job := range validJobs {
-		documents = append(documents, vector.Document{
-			ID: fmt.Sprintf("%s%d", dao.CannedResponseVectorIDPrefix, job.resp.Id),
-			Metadata: map[string]any{
-				dao.VectorMetadataKeyQuestion: job.question,
-				dao.VectorMetadataKeyAnswer:   job.resp.Content,
-				dao.VectorMetadataKeySourceID: int64(job.resp.Id),
+		documents = append(documents, &schema.Document{
+			ID:      fmt.Sprintf("%s%d", dao.CannedResponseVectorIDPrefix, resp.Id),
+			Content: question,
+			MetaData: map[string]any{
+				dao.VectorMetadataKeyQuestion: question,
+				dao.VectorMetadataKeyAnswer:   resp.Content,
+				dao.VectorMetadataKeySourceID: int64(resp.Id),
 			},
-			Embedding: embeddings[i],
 		})
 	}
-	return documents, nil
+	return documents
 }
 
 // syncExactMatchCache 使用给定的规则列表重建Redis和内存中的精确匹配缓存。

@@ -1,12 +1,14 @@
 package dao
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/vector"
 	"github.com/twbworld/agent/model/enum"
@@ -33,18 +35,28 @@ type SearchResult struct {
 
 type VectorDB struct{}
 
-// BatchUpsert 将文档批量插入或更新到向量数据库
-func (d *VectorDB) BatchUpsert(ctx context.Context, documents []vector.Document) (int, error) {
-	if global.VectorDB == nil || len(documents) == 0 {
+// BatchUpsert 将 Eino 文档批量写入向量数据库（自动完成向量化）
+func (d *VectorDB) BatchUpsert(ctx context.Context, documents []*schema.Document) (int, error) {
+	if global.VectorDB == nil || global.EmbeddingService == nil || len(documents) == 0 {
 		return 0, nil
 	}
 
-	err := global.VectorDB.Upsert(ctx, enum.VectorCollectionName, documents)
+	var vectorDim int
+	if dim := global.Config().LLMEmbedding.Dimensions; dim != nil && *dim > 0 {
+		vectorDim = *dim
+	}
+
+	ids, err := global.VectorDB.Upsert(ctx, vector.UpsertRequest{
+		Collection: enum.VectorCollectionName,
+		Documents:  documents,
+		Embedder:   global.EmbeddingService,
+		VectorDim:  vectorDim,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("批量更新/插入文档到向量数据库失败: %w", err)
 	}
 
-	return len(documents), nil
+	return len(ids), nil
 }
 
 // PruneStale 清理已被删除的旧关键字
@@ -88,8 +100,8 @@ func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, err
 }
 
 // Search 根据查询文本从向量数据库中获取最相似的内容
-func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, limit int64, scoreThreshold float32) ([]SearchResult, error) {
-	if global.VectorDB == nil {
+func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreThreshold float32) ([]SearchResult, error) {
+	if global.VectorDB == nil || global.EmbeddingService == nil {
 		return nil, sql.ErrNoRows
 	}
 
@@ -100,7 +112,13 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, limit i
 		scoreThreshold = 0.1
 	}
 
-	res, err := global.VectorDB.Search(ctx, enum.VectorCollectionName, queryEmbedding, new(uint64(limit)), &scoreThreshold)
+	docs, err := global.VectorDB.Search(ctx, vector.SearchRequest{
+		Collection:     enum.VectorCollectionName,
+		Query:          query,
+		Embedder:       global.EmbeddingService,
+		TopK:           int(limit),
+		ScoreThreshold: new(float64(scoreThreshold)),
+	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -108,19 +126,23 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, limit i
 		return nil, fmt.Errorf("在向量数据库中查询失败: %w", err)
 	}
 
-	if len(res) == 0 {
+	if len(docs) == 0 {
 		return nil, sql.ErrNoRows
 	}
 
-	// 解析元数据并组装检索结果
-	var results []SearchResult
-	for _, item := range res {
-		answer, _ := item.Metadata[VectorMetadataKeyAnswer].(string)
-		question, _ := item.Metadata[VectorMetadataKeyQuestion].(string)
+	// 解析 Eino Document 元数据并组装检索结果
+	results := make([]SearchResult, 0, len(docs))
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		answer, _ := doc.MetaData[VectorMetadataKeyAnswer].(string)
+		question, _ := doc.MetaData[VectorMetadataKeyQuestion].(string)
+		question = cmp.Or(question, doc.Content)
 
-		// 兼容不同驱动(如Qdrant和Chroma)反序列化出来的数值类型
+		// 兼容不同后端驱动反序列化出来的数值类型
 		var sourceID int64
-		switch v := item.Metadata[VectorMetadataKeySourceID].(type) {
+		switch v := doc.MetaData[VectorMetadataKeySourceID].(type) {
 		case float64:
 			sourceID = int64(v)
 		case int:
@@ -130,14 +152,14 @@ func (d *VectorDB) Search(ctx context.Context, queryEmbedding []float32, limit i
 		}
 
 		if answer == "" {
-			global.Log.Warnf("无法从元数据中解析回答: %v", item.Metadata)
+			global.Log.Warnf("无法从元数据中解析回答: %v", doc.MetaData)
 			continue
 		}
 
 		results = append(results, SearchResult{
 			Question:   question,
 			Answer:     answer,
-			Similarity: item.Similarity,
+			Similarity: float32(doc.Score()),
 			SourceID:   sourceID,
 		})
 	}

@@ -1,6 +1,7 @@
 package initialize
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -8,9 +9,9 @@ import (
 	"strings"
 	"time"
 
+	einoemb "github.com/cloudwego/eino-ext/components/embedding/openai"
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
-	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
@@ -259,6 +260,7 @@ func checkLLMModels(ctx context.Context, baseURL, auth string) error {
 }
 
 // initLLMEmbedding 初始化向量化服务
+// initLLMEmbedding 初始化向量化服务
 func (i *Initializer) initLLMEmbedding(ctx context.Context) error {
 	cfg := global.Config().LLMEmbedding
 	if cfg.Url == "" || cfg.Model == "" {
@@ -266,45 +268,53 @@ func (i *Initializer) initLLMEmbedding(ctx context.Context) error {
 		global.EmbeddingService = nil
 		return nil
 	}
-	config := openai.DefaultConfig(cfg.Auth)
-	config.BaseURL = cfg.Url
 
-	// 合理设置Embedding客户端的超时时间
-	finalTimeout := max(cfg.Timeout, cfg.BatchTimeout)
+	finalTimeout := cmp.Or(max(cfg.Timeout, cfg.BatchTimeout), 60)
 
-	if finalTimeout == 0 {
-		finalTimeout = 60
+	embedder, err := einoemb.NewEmbedder(ctx, &einoemb.EmbeddingConfig{
+		APIKey:     cfg.Auth,
+		BaseURL:    cfg.Url,
+		Model:      cfg.Model,
+		Dimensions: cfg.Dimensions,
+		Timeout:    time.Duration(finalTimeout) * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化向量化服务失败 (url: %s): %w", cfg.Url, err)
 	}
-
-	config.HTTPClient = &http.Client{Timeout: time.Duration(finalTimeout) * time.Second}
-
-	openAIClient := openai.NewClientWithConfig(config)
 
 	ctxReq, cancel := context.WithTimeout(ctx, time.Duration(finalTimeout)*time.Second)
 	defer cancel()
-	// 通过ListModels接口验证向量化服务是否可用
-	if _, err := openAIClient.ListModels(ctxReq); err != nil {
-		return fmt.Errorf("向量化服务无法连接 (url: %s): %w", config.BaseURL, err)
+	// 与 initLLM 保持一致，轻量校验 OpenAI 兼容端点连通性
+	if err := checkLLMModels(ctxReq, cfg.Url, cfg.Auth); err != nil {
+		return fmt.Errorf("向量化服务无法连接 (url: %s): %w", cfg.Url, err)
 	}
 
-	global.EmbeddingService = embedding.NewClient(
-		openAIClient,
-		cfg.Model,
-	)
+	global.EmbeddingService = embedding.NewClient(embedder)
 	global.Log.Info("向量化服务初始化成功")
 	return nil
 }
 
 func (i *Initializer) initVectorDB(ctx context.Context) error {
-	if global.Config().VectorDB.Url == "" {
+	cfg := global.Config().VectorDB
+	if cfg.Url == "" {
 		global.Log.Info("向量数据库未配置，跳过初始化")
 		global.VectorDB = nil
 		return nil
 	}
-	client, err := vector.NewQdrantClient(
-		global.Config().VectorDB.Url,
-		global.Config().VectorDB.Auth,
+
+	var (
+		client vector.Service
+		err    error
 	)
+
+	// 按驱动类型初始化，便于后续平滑扩展 Milvus / Redis / ES 等 Eino 后端
+	switch cfg.Type {
+	case enum.VectorDBQdrant, "":
+		client, err = vector.NewQdrantClient(cfg.Url, cfg.Auth)
+	default:
+		global.VectorDB = nil
+		return fmt.Errorf("不支持的向量数据库类型: %s", cfg.Type)
+	}
 	if err != nil {
 		global.VectorDB = nil
 		return fmt.Errorf("VectorDB客户端创建失败: %v", err)
@@ -316,7 +326,7 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 	if err = client.Heartbeat(hbCtx); err != nil {
 		_ = client.Close()
 		global.VectorDB = nil
-		return fmt.Errorf("VectorDB服务无法连接 (url: %s): %w", global.Config().VectorDB.Url, err)
+		return fmt.Errorf("VectorDB服务无法连接 (url: %s): %w", cfg.Url, err)
 	}
 
 	global.VectorDB = client

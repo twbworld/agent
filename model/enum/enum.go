@@ -7,6 +7,15 @@ const (
 	SQLITE DBType = `sqlite3`
 )
 
+type VectorDBType string
+
+const (
+	VectorDBQdrant VectorDBType = `qdrant`
+	VectorDBMilvus VectorDBType = `milvus`
+	VectorDBRedis  VectorDBType = `redis`
+	VectorDBES     VectorDBType = `es`
+)
+
 type Msg string
 
 const (

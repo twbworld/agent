@@ -16,6 +16,8 @@ import (
 
 	"github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
 	"github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp/session"
+	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
@@ -273,6 +275,7 @@ func (c *client) GetToolDescriptions() map[string]string {
 	return descriptions
 }
 
+// 为 Dashboard 等直接调用注入 Tool RunInfo，走统一 Eino 切面
 func (c *client) ExecuteTool(ctx context.Context, clientName, toolName string, arguments jsontext.Value) (string, error) {
 	c.mu.RLock()
 	entry, ok := c.entries[clientName]
@@ -290,7 +293,21 @@ func (c *client) ExecuteTool(ctx context.Context, clientName, toolName string, a
 		return "", fmt.Errorf("未找到MCP工具 '%s.%s'", clientName, toolName)
 	}
 
-	return adapter.InvokableRun(ctx, string(arguments))
+	cbCtx := callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      adapter.info.Name,
+		Type:      adapter.GetType(),
+		Component: components.ComponentOfTool,
+	})
+	return adapter.InvokableRun(cbCtx, string(arguments))
+}
+
+func (a *mcpToolAdapter) GetType() string {
+	return cmp.Or(a.clientName, "MCP")
+}
+
+// IsCallbacksEnabled 声明由适配器接管回调，避免 ToolsNode 重复触发并同时覆盖 ExecuteTool 场景
+func (a *mcpToolAdapter) IsCallbacksEnabled() bool {
+	return true
 }
 
 // mcpToolAdapter 将 officialmcp 工具适配为统一规范的 Eino InvokableTool
@@ -314,25 +331,31 @@ func (a *mcpToolAdapter) InvokableRun(ctx context.Context, argumentsInJSON strin
 		args = coerced
 	}
 
-	const slowThreshold = 3 * time.Second
-	start := time.Now()
-	raw, err := a.tool.InvokableRun(ctx, args, opts...)
-	elapsed := time.Since(start)
+	manualCB := !components.IsCallbacksEnabled(a.tool)
+	cbCtx := callbacks.EnsureRunInfo(ctx, a.GetType(), components.ComponentOfTool)
+	if manualCB {
+		cbCtx = callbacks.OnStart(cbCtx, &tool.CallbackInput{ArgumentsInJSON: args})
+	}
+
+	raw, err := a.tool.InvokableRun(cbCtx, args, opts...)
 	if err != nil {
-		a.log.WithError(err).Warnf("[MCP指标] 工具 [%s.%s] 调用失败, 耗时: %v", a.clientName, a.info.Name, elapsed)
-		return "", fmt.Errorf("[调用工具错误]%w", err)
+		wrappedErr := fmt.Errorf("[调用工具错误]%w", err)
+		if manualCB {
+			callbacks.OnError(cbCtx, wrappedErr)
+		}
+		return "", wrappedErr
 	}
 
 	result, err := unwrapCallToolResult(raw)
 	if err != nil {
-		a.log.Warnf("[MCP指标] 工具 [%s.%s] 响应业务错误, 耗时: %v, error: %v", a.clientName, a.info.Name, elapsed, err)
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
+		}
 		return "", err
 	}
 
-	if elapsed > slowThreshold {
-		a.log.Warnf("[MCP指标] 工具 [%s.%s] 调用耗时过长(慢调用), 耗时: %v, 返回大小: %d bytes", a.clientName, a.info.Name, elapsed, len(result))
-	} else {
-		a.log.Debugf("[MCP指标] 工具 [%s.%s] 调用完成, 耗时: %v, 返回大小: %d bytes", a.clientName, a.info.Name, elapsed, len(result))
+	if manualCB {
+		callbacks.OnEnd(cbCtx, &tool.CallbackOutput{Response: result})
 	}
 	return result, nil
 }

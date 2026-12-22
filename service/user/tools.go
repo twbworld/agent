@@ -227,7 +227,7 @@ func (m *toolManager) BuildToolsNodeConfig(ctx context.Context, tools []tool.Bas
 		// 中间件洋葱顺序：错误兜底(最外层) -> 长度截断与日志 -> 参数安全注入与归属校验(最内层，确保校验完整JSON)
 		ToolCallMiddlewares: []compose.ToolMiddleware{
 			{Invokable: m.errorRecoveryMiddleware()},
-			{Invokable: m.traceAndTruncateMiddleware()},
+			{Invokable: m.truncateMiddleware()},
 			{Invokable: m.securityMiddleware(sensitiveFields, sender)},
 		},
 	}
@@ -276,13 +276,10 @@ func (m *toolManager) errorRecoveryMiddleware() compose.InvokableToolMiddleware 
 	}
 }
 
-func (m *toolManager) traceAndTruncateMiddleware() compose.InvokableToolMiddleware {
+func (m *toolManager) truncateMiddleware() compose.InvokableToolMiddleware {
 	const maxToolResultLength = 4096
 	return func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
 		return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
-			if m.log != nil {
-				m.log.Debugf("LLM调用[%s]工具==========参数: %s", input.Name, input.Arguments)
-			}
 			out, err := next(ctx, input)
 			if err != nil || out == nil {
 				return out, err

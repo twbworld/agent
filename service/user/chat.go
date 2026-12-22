@@ -332,7 +332,6 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	}
 
 	if errors.Is(vectorErr, embedding.ErrEmbeddingDown) {
-		s.alert.SendAlert(ctx, "embedding_down", fmt.Sprintf("🚨 Embedding向量化服务宕机/不可用: %v", vectorErr), 5*time.Minute)
 		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
 		return
 	}

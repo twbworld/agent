@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components"
 
 	einoembedding "github.com/cloudwego/eino/components/embedding"
 )
@@ -25,13 +27,37 @@ func NewClient(embedder einoembedding.Embedder) Service {
 	}
 }
 
+func (c *client) GetType() string {
+	if typer, ok := c.embedder.(components.Typer); ok {
+		return typer.GetType()
+	}
+	return "OpenAI"
+}
+
+func (c *client) IsCallbacksEnabled() bool {
+	return true
+}
+
 func (c *client) EmbedStrings(ctx context.Context, texts []string, opts ...einoembedding.Option) ([][]float64, error) {
 	if c.embedder == nil || len(texts) == 0 {
 		return nil, nil // 向量化服务未启用或输入为空，静默返回
 	}
 
-	vectors, err := c.embedder.EmbedStrings(ctx, texts, opts...)
+	manualCB := !components.IsCallbacksEnabled(c.embedder)
+	cbCtx := ctx
+	if manualCB {
+		cbCtx = callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+			Type:      c.GetType(),
+			Component: components.ComponentOfEmbedding,
+		})
+		cbCtx = callbacks.OnStart(cbCtx, &einoembedding.CallbackInput{Texts: texts})
+	}
+
+	vectors, err := c.embedder.EmbedStrings(cbCtx, texts, opts...)
 	if err != nil {
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
+		}
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, err
 		}
@@ -39,8 +65,15 @@ func (c *client) EmbedStrings(ctx context.Context, texts []string, opts ...einoe
 	}
 
 	if len(vectors) != len(texts) {
-		return nil, fmt.Errorf("向量数据不匹配: expected %d, got %d", len(texts), len(vectors))
+		mismatchErr := fmt.Errorf("向量数据不匹配: expected %d, got %d", len(texts), len(vectors))
+		if manualCB {
+			callbacks.OnError(cbCtx, mismatchErr)
+		}
+		return nil, mismatchErr
 	}
 
+	if manualCB {
+		callbacks.OnEnd(cbCtx, &einoembedding.CallbackOutput{Embeddings: vectors})
+	}
 	return vectors, nil
 }

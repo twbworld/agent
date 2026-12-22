@@ -184,7 +184,6 @@ func (m *Manager) ProcessAndCacheResponses(ctx context.Context, responses []chat
 			if _, err := dao.App.VectorDB.BatchUpsert(upsertCtx, documentsForVectorDB); err != nil {
 				return fmt.Errorf("精准更新向量数据库失败: %w", err)
 			}
-			global.Log.Debugf("成功精准更新 %d 条规则到向量数据库", len(documentsForVectorDB))
 			return nil
 		})
 	}

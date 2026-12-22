@@ -49,7 +49,6 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		if errors.Is(err, embedding.ErrEmbeddingDown) {
 			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
 		}
-		s.alert.SendAlert(ctx, "vector_db_down", fmt.Sprintf("🚨 向量数据库查询失败(可能离线)，语义检索已降级: %v", err), 5*time.Minute)
 		return nil, err
 	}
 	return results, nil

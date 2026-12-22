@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/cloudwego/eino/callbacks"
+"github.com/cloudwego/eino/components"
 	qdrantindexer "github.com/cloudwego/eino-ext/components/indexer/qdrant"
 	qdrantretriever "github.com/cloudwego/eino-ext/components/retriever/qdrant"
 	einoembedding "github.com/cloudwego/eino/components/embedding"
@@ -110,8 +112,15 @@ func (c *qdrantClient) Upsert(ctx context.Context, req UpsertRequest) ([]string,
 		return nil, errors.New("Embedding 服务未初始化")
 	}
 
-	idx, err := c.getOrCreateIndexer(ctx, req.Collection, req.Embedder, req.VectorDim, req.BatchSize)
+	cbCtx := callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      req.Collection,
+		Type:      "Qdrant",
+		Component: components.ComponentOfIndexer,
+	})
+
+	idx, err := c.getOrCreateIndexer(cbCtx, req.Collection, req.Embedder, req.VectorDim, req.BatchSize)
 	if err != nil {
+		callbacks.OnError(cbCtx, err)
 		return nil, err
 	}
 
@@ -148,8 +157,29 @@ func (c *qdrantClient) Upsert(ctx context.Context, req UpsertRequest) ([]string,
 		return nil, nil
 	}
 
-	if _, err := idx.Store(ctx, docsToStore); err != nil {
+	if idxType := componentType(idx, "Qdrant"); idxType != "Qdrant" {
+		cbCtx = callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+			Name:      req.Collection,
+			Type:      idxType,
+			Component: components.ComponentOfIndexer,
+		})
+	}
+
+	manualCB := !components.IsCallbacksEnabled(idx)
+	if manualCB {
+		cbCtx = callbacks.OnStart(cbCtx, &einoindexer.CallbackInput{Docs: docsToStore})
+	}
+
+	ids, err := idx.Store(cbCtx, docsToStore)
+	if err != nil {
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
+		}
 		return nil, err
+	}
+
+	if manualCB {
+		callbacks.OnEnd(cbCtx, &einoindexer.CallbackOutput{IDs: ids})
 	}
 	return originalIDs, nil
 }
@@ -169,16 +199,40 @@ func (c *qdrantClient) Search(ctx context.Context, req SearchRequest) ([]*schema
 		threshold = *req.ScoreThreshold
 	}
 
-	ret, exists, err := c.getOrCreateRetriever(ctx, req.Collection, req.Embedder, topK, threshold)
+	cbCtx := callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      req.Collection,
+		Type:      "Qdrant",
+		Component: components.ComponentOfRetriever,
+	})
+
+	ret, exists, err := c.getOrCreateRetriever(cbCtx, req.Collection, req.Embedder, topK, threshold)
 	if err != nil {
+		callbacks.OnError(cbCtx, err)
 		return nil, err
 	}
 	if !exists {
 		return nil, nil
 	}
 
+	if retType := componentType(ret, "Qdrant"); retType != "Qdrant" {
+		cbCtx = callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+			Name:      req.Collection,
+			Type:      retType,
+			Component: components.ComponentOfRetriever,
+		})
+	}
+
+	manualCB := !components.IsCallbacksEnabled(ret)
+	if manualCB {
+		cbCtx = callbacks.OnStart(cbCtx, &einoretriever.CallbackInput{
+			Query:          req.Query,
+			TopK:           topK,
+			ScoreThreshold: new(threshold),
+		})
+	}
+
 	docs, err := ret.Retrieve(
-		ctx,
+		cbCtx,
 		req.Query,
 		einoretriever.WithTopK(topK),
 		einoretriever.WithScoreThreshold(threshold),
@@ -187,11 +241,20 @@ func (c *qdrantClient) Search(ctx context.Context, req SearchRequest) ([]*schema
 		// 若集合在缓存期间被外部删除，清理缓存并按空结果降级
 		if existsNow, checkErr := c.client.CollectionExists(ctx, req.Collection); checkErr == nil && !existsNow {
 			c.invalidateCollection(req.Collection)
+			if manualCB {
+				callbacks.OnEnd(cbCtx, &einoretriever.CallbackOutput{})
+			}
 			return nil, nil
+		}
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
 		}
 		return nil, err
 	}
 
+	if manualCB {
+		callbacks.OnEnd(cbCtx, &einoretriever.CallbackOutput{Docs: docs})
+	}
 	return docs, nil
 }
 
@@ -367,7 +430,12 @@ func (c *qdrantClient) resolveVectorDim(ctx context.Context, collection string, 
 		}
 	}
 
-	vecs, err := embedder.EmbedStrings(ctx, []string{"dimension_probe"})
+	probeCtx := callbacks.ReuseHandlers(ctx, &callbacks.RunInfo{
+		Name:      "dimension_probe",
+		Type:      componentType(embedder, "OpenAI"),
+		Component: components.ComponentOfEmbedding,
+	})
+	vecs, err := embedder.EmbedStrings(probeCtx, []string{"dimension_probe"})
 	if err != nil {
 		return 0, fmt.Errorf("探测向量维度失败: %w", err)
 	}
@@ -375,6 +443,15 @@ func (c *qdrantClient) resolveVectorDim(ctx context.Context, collection string, 
 		return 0, errors.New("探测到的向量维度为空")
 	}
 	return len(vecs[0]), nil
+}
+
+func componentType(comp any, fallback string) string {
+	if typer, ok := comp.(components.Typer); ok {
+		if typ := typer.GetType(); typ != "" {
+			return typ
+		}
+	}
+	return fallback
 }
 
 func (c *qdrantClient) invalidateCollection(collection string) {

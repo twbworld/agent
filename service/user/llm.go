@@ -1,14 +1,13 @@
 package user
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
-	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/llm"
@@ -18,9 +17,9 @@ import (
 )
 
 type LLMService interface {
-	Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
+	Triage(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
 	// RunReActLoop 控制着LLM进行"思考-调用-观察"的多轮循环，并处理最终响应
-	RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LLMMessage, sender common.Sender) (*common.LLMComplexResponse, []common.LLMMessage, error)
+	RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []*schema.Message, sender common.Sender) (*common.LLMComplexResponse, []*schema.Message, error)
 }
 
 type llmService struct {
@@ -41,7 +40,7 @@ func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, 
 	}
 }
 
-func (s *llmService) Triage(ctx context.Context, content string, history []common.LLMMessage, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
+func (s *llmService) Triage(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
 	if global.LLMService == nil {
 		return nil, fmt.Errorf("LLM客户端未初始化")
 	}
@@ -52,7 +51,7 @@ func (s *llmService) Triage(ctx context.Context, content string, history []commo
 	// 按 Context(键已排序) -> RAG问题 -> 用户输入 的确定性顺序格式化提示词
 	messages, err := s.prompts.FormatTriage(ctx, llm.TriagePromptInput{
 		Content:            content,
-		History:            toSchemaMessages(history),
+		History:            history,
 		RetrievedQuestions: retrievedQuestions,
 		Sender:             sender,
 	})
@@ -129,7 +128,7 @@ func buildTriageSchema(questionCount int) *jsonschema.Schema {
 	return s
 }
 
-func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []common.LLMMessage, sender common.Sender) (*common.LLMComplexResponse, []common.LLMMessage, error) {
+func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []*schema.Message, sender common.Sender) (*common.LLMComplexResponse, []*schema.Message, error) {
 	if global.LLMService == nil {
 		return nil, nil, fmt.Errorf("LLM客户端未初始化")
 	}
@@ -159,7 +158,7 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	// 能够确保后续工具调用的 N 个回合之间始终保持绝对连贯且越来越长的 KV 前缀，实现 100% 缓存命中。
 	messages, err := s.prompts.FormatAgent(ctx, llm.AgentPromptInput{
 		Content:       req.Content,
-		History:       toSchemaMessages(history),
+		History:       history,
 		ReferenceDocs: toReferenceDocs(referenceDocs),
 		Sender:        sender,
 		Location:      global.Tz,
@@ -181,7 +180,11 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 
 	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq)
 	originalLen := len(messages)
-	intermediates := toCommonMessages(finalMsgs[min(originalLen, len(finalMsgs)):])
+	var intermediates []*schema.Message
+	if len(finalMsgs) > originalLen {
+		// 拷贝切片，避免长生命周期引用前置 prompt/history 底层数组导致内存泄漏
+		intermediates = slices.Clone(finalMsgs[originalLen:])
+	}
 
 	// 处理兜底强制退出
 	if errors.Is(err, llm.ErrMaxRoundsExceeded) {
@@ -203,24 +206,19 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 
 	// 提取最终回复并剥离末尾助手消息，避免与 chat.go 追加逻辑重复写入历史
 	var finalReply string
-	end := len(finalMsgs)
-	if end > originalLen {
-		lastMsg := finalMsgs[end-1]
+	if n := len(intermediates); n > 0 {
+		lastMsg := intermediates[n-1]
 		if lastMsg != nil && lastMsg.Role == schema.Assistant && len(lastMsg.ToolCalls) == 0 {
 			finalReply = lastMsg.Content
-			end--
+			intermediates[n-1] = nil
+			intermediates = intermediates[:n-1]
 		}
-	}
-
-	var intermediateMsgs []common.LLMMessage
-	if end > originalLen {
-		intermediateMsgs = toCommonMessages(finalMsgs[originalLen:end])
 	}
 
 	return &common.LLMComplexResponse{
 		TransferToHuman: false,
 		Reply:           finalReply,
-	}, intermediateMsgs, nil
+	}, intermediates, nil
 }
 
 func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
@@ -232,89 +230,6 @@ func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
 		res[i] = llm.ReferenceDoc{
 			Question: doc.Question,
 			Answer:   doc.Answer,
-		}
-	}
-	return res
-}
-
-func toSchemaMessages(msgs []common.LLMMessage) []*schema.Message {
-	if len(msgs) == 0 {
-		return nil
-	}
-	res := make([]*schema.Message, len(msgs))
-	for i, msg := range msgs {
-		sm := &schema.Message{
-			Role:       schema.RoleType(msg.Role),
-			Content:    msg.Content,
-			Name:       msg.Name,
-			ToolCallID: msg.ToolCallID,
-			ToolCalls:  toSchemaToolCalls(msg.ToolCalls),
-		}
-		if sm.Role == schema.Tool {
-			sm.ToolName = msg.Name
-		}
-		res[i] = sm
-	}
-	return res
-}
-
-func toCommonMessages(msgs []*schema.Message) []common.LLMMessage {
-	if len(msgs) == 0 {
-		return nil
-	}
-	res := make([]common.LLMMessage, 0, len(msgs))
-	for _, msg := range msgs {
-		if msg == nil {
-			continue
-		}
-		name := msg.Name
-		if msg.Role == schema.Tool {
-			name = cmp.Or(msg.ToolName, msg.Name)
-		}
-		res = append(res, common.LLMMessage{
-			Role:       string(msg.Role),
-			Content:    msg.Content,
-			ToolCalls:  toOpenAIToolCalls(msg.ToolCalls),
-			ToolCallID: msg.ToolCallID,
-			Name:       name,
-		})
-	}
-	return res
-}
-
-func toSchemaToolCalls(calls []openai.ToolCall) []schema.ToolCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	res := make([]schema.ToolCall, len(calls))
-	for i, tc := range calls {
-		res[i] = schema.ToolCall{
-			Index: tc.Index,
-			ID:    tc.ID,
-			Type:  string(tc.Type),
-			Function: schema.FunctionCall{
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			},
-		}
-	}
-	return res
-}
-
-func toOpenAIToolCalls(calls []schema.ToolCall) []openai.ToolCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	res := make([]openai.ToolCall, len(calls))
-	for i, tc := range calls {
-		res[i] = openai.ToolCall{
-			Index: tc.Index,
-			ID:    tc.ID,
-			Type:  openai.ToolType(tc.Type),
-			Function: openai.FunctionCall{
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			},
 		}
 	}
 	return res

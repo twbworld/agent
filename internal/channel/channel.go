@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/gin-gonic/gin"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
@@ -84,7 +85,7 @@ type Adapter interface {
 	AssignSession(ctx context.Context, sessionID string, attrs common.CustomAttributes, currentTeamID *int) error
 
 	// FetchRemoteHistory 从下游渠道平台拉取原始的历史聊天记录，用于缓存未命中时的回源构建
-	FetchRemoteHistory(ctx context.Context, sessionID string, currentMsg string) ([]common.LLMMessage, error)
+	FetchRemoteHistory(ctx context.Context, sessionID string, currentMsg string) ([]*schema.Message, error)
 
 	// EnsureActiveSession 确保联系人存在有效会话：新用户创建，老用户复活。返回有效的 SessionID。
 	EnsureActiveSession(ctx context.Context, contactID, sourceID string) (string, error)

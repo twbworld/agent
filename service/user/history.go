@@ -7,20 +7,20 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/redis"
-	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/utils"
 )
 
 // HistoryService 定义会话历史缓存服务接口（渠道无关）
 type HistoryService interface {
 	// GetOrFetch 封装“缓存优先+防击穿分布式锁”回源逻辑
-	GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]common.LLMMessage, error), forceFetch ...bool) ([]common.LLMMessage, error)
+	GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error)
 	// Append 原子追加消息并刷新带抖动的 TTL
-	Append(ctx context.Context, sessionID string, messages ...common.LLMMessage) error
+	Append(ctx context.Context, sessionID string, messages ...*schema.Message) error
 	// Set 直接覆盖写入 Redis 历史记录缓存
-	Set(ctx context.Context, sessionID string, history []common.LLMMessage) error
+	Set(ctx context.Context, sessionID string, history []*schema.Message) error
 }
 
 type historyService struct{}
@@ -34,7 +34,7 @@ func (s *historyService) convID(sessionID string) uint {
 	return uint(id)
 }
 
-func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]common.LLMMessage, error), forceFetch ...bool) ([]common.LLMMessage, error) {
+func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error) {
 	if global.RedisClient == nil {
 		return fetcher(ctx)
 	}
@@ -87,7 +87,7 @@ func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, curre
 	return history, nil
 }
 
-func (s *historyService) Append(ctx context.Context, sessionID string, messages ...common.LLMMessage) error {
+func (s *historyService) Append(ctx context.Context, sessionID string, messages ...*schema.Message) error {
 	if global.RedisClient == nil || len(messages) == 0 {
 		return nil
 	}
@@ -96,7 +96,7 @@ func (s *historyService) Append(ctx context.Context, sessionID string, messages 
 	return global.RedisClient.AppendToConversationHistory(ctx, s.convID(sessionID), ttl, messages...)
 }
 
-func (s *historyService) Set(ctx context.Context, sessionID string, history []common.LLMMessage) error {
+func (s *historyService) Set(ctx context.Context, sessionID string, history []*schema.Message) error {
 	if global.RedisClient == nil {
 		return nil
 	}

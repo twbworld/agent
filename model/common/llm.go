@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/model/enum"
 )
 
@@ -28,15 +27,6 @@ type ActiveTasksMap struct {
 
 type ReloadRequest struct {
 	Name string `json:"name"`
-}
-
-// LLMMessage 定义了发送给LLM的聊天消息格式以及存入 Redis 的历史记录格式
-type LLMMessage struct {
-	Role       string            `json:"role"`                   // 消息角色，例如 "user", "assistant", "system", "tool"
-	Content    string            `json:"content"`                // 消息内容
-	ToolCalls  []openai.ToolCall `json:"tool_calls,omitempty"`   // Assistant角色时，原生的工具调用列表
-	ToolCallID string            `json:"tool_call_id,omitempty"` // Tool角色时，对应的调用ID
-	Name       string            `json:"name,omitempty"`         // 对应的函数名称（Tool 角色使用）
 }
 
 // TriageResult 结构体定义了分诊台LLM返回的JSON格式

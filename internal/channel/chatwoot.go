@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/gin-gonic/gin"
-	"github.com/sashabaranov/go-openai"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
 	"github.com/twbworld/agent/internal/redis"
@@ -251,7 +251,7 @@ func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, a
 }
 
 // FetchRemoteHistory 从 Chatwoot 拉取原生会话历史，做引用拼接与上下文清洗
-func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID string, currentMsg string) ([]common.LLMMessage, error) {
+func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID string, currentMsg string) ([]*schema.Message, error) {
 	convID, err := strconv.ParseUint(sessionID, 10, 64)
 	if err != nil || global.ChatwootService == nil {
 		return nil, err
@@ -276,7 +276,7 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 		}
 	}
 
-	history := make([]common.LLMMessage, 0, len(rawMsgs))
+	history := make([]*schema.Message, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
 		// 过滤掉超过历史最大保留时间的旧消息
 		if historyMaxAgeCutoff > 0 && m.CreatedAt < historyMaxAgeCutoff {
@@ -294,12 +294,12 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 			}
 		}
 
-		var role string
+		var role schema.RoleType
 		switch {
 		case m.MessageType == chatwoot.MessageDirectionIncoming && (m.Sender.Type == chatwoot.SenderContact || m.Sender.Type == ""):
-			role = openai.ChatMessageRoleUser
+			role = schema.User
 		case m.MessageType == chatwoot.MessageDirectionOutgoing:
-			role = openai.ChatMessageRoleAssistant
+			role = schema.Assistant
 		default:
 			continue
 		}
@@ -311,7 +311,7 @@ func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID stri
 				content = fmt.Sprintf("[回复:%s] %s", replyTarget, content)
 			}
 		}
-		history = append(history, common.LLMMessage{Role: role, Content: content})
+		history = append(history, &schema.Message{Role: role, Content: content})
 	}
 	return history, nil
 }

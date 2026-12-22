@@ -8,9 +8,9 @@ import (
 	"net"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/go-redis/redis/v8"
 	"github.com/sirupsen/logrus"
-	"github.com/twbworld/agent/model/common"
 )
 
 const (
@@ -46,11 +46,11 @@ type Service interface {
 	// AcquireCooldown 尝试获取防抖/冷却期通行证 (首次返回 true，TTL 内重复触发返回 false)
 	AcquireCooldown(ctx context.Context, prefix, identifier string, ttl time.Duration) bool
 	// 从Redis获取指定会话的聊天记录
-	GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error)
+	GetConversationHistory(ctx context.Context, conversationID uint) ([]*schema.Message, error)
 	// 将聊天记录保存到Redis，并设置过期时间
-	SetConversationHistory(ctx context.Context, conversationID uint, history []common.LLMMessage, ttl time.Duration) error
+	SetConversationHistory(ctx context.Context, conversationID uint, history []*schema.Message, ttl time.Duration) error
 	// 向Redis中指定会话的聊天记录追加一条或多条新消息，并重置过期时间
-	AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LLMMessage) error
+	AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) error
 }
 
 type client struct {
@@ -139,7 +139,7 @@ func (c *client) AcquireCooldown(ctx context.Context, prefix, identifier string,
 	return acquired
 }
 
-func (c *client) GetConversationHistory(ctx context.Context, conversationID uint) ([]common.LLMMessage, error) {
+func (c *client) GetConversationHistory(ctx context.Context, conversationID uint) ([]*schema.Message, error) {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 	val, err := c.rdb.Get(ctx, key).Result()
 	if err == redis.Nil {
@@ -149,14 +149,14 @@ func (c *client) GetConversationHistory(ctx context.Context, conversationID uint
 		return nil, fmt.Errorf("从Redis获取聊天记录失败: %w", err)
 	}
 
-	var history []common.LLMMessage
+	var history []*schema.Message
 	if err := json.Unmarshal([]byte(val), &history); err != nil {
 		return nil, fmt.Errorf("反序列化聊天记录失败: %w", err)
 	}
 	return history, nil
 }
 
-func (c *client) SetConversationHistory(ctx context.Context, conversationID uint, history []common.LLMMessage, ttl time.Duration) error {
+func (c *client) SetConversationHistory(ctx context.Context, conversationID uint, history []*schema.Message, ttl time.Duration) error {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 	jsonBytes, err := json.Marshal(history)
 	if err != nil {
@@ -165,7 +165,7 @@ func (c *client) SetConversationHistory(ctx context.Context, conversationID uint
 	return c.rdb.Set(ctx, key, jsonBytes, ttl).Err()
 }
 
-func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...common.LLMMessage) error {
+func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) error {
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 
 	// Watch 事务在并发冲突时返回 TxFailedErr，重试最多 3 次
@@ -173,9 +173,9 @@ func (c *client) AppendToConversationHistory(ctx context.Context, conversationID
 	for range maxRetries {
 		err := c.rdb.Watch(ctx, func(tx *redis.Tx) error {
 			val, err := tx.Get(ctx, key).Result()
-			var history []common.LLMMessage
+			var history []*schema.Message
 			if err == redis.Nil {
-				history = []common.LLMMessage{}
+				history = []*schema.Message{}
 			} else if err != nil {
 				return fmt.Errorf("从Redis获取聊天记录失败: %w", err)
 			} else {

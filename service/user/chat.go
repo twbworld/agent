@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/sashabaranov/go-openai"
+	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/channel"
@@ -176,10 +176,7 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 		s.async.GoSafe(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = s.history.Append(bgCtx, msg.SessionID, common.LLMMessage{
-				Role:    openai.ChatMessageRoleAssistant,
-				Content: msg.Content,
-			})
+			_ = s.history.Append(bgCtx, msg.SessionID, schema.AssistantMessage(msg.Content, nil))
 		})
 		return
 	}
@@ -268,8 +265,8 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = s.history.Append(bgCtx, msg.SessionID,
-				common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: msg.Content},
-				common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: answer},
+				schema.UserMessage(msg.Content),
+				schema.AssistantMessage(answer, nil),
 			)
 		})
 		return
@@ -308,7 +305,7 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	// 3. 并发双路 I/O：向量相似检索与会话上下文读取
 	var vectorResults []dao.SearchResult
 	var vectorErr error
-	var history []common.LLMMessage
+	var history []*schema.Message
 	eg, egCtx := errgroup.WithContext(ctx)
 
 	eg.Go(func() error {
@@ -321,7 +318,7 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	})
 	eg.Go(func() error {
 		var err error
-		history, err = s.history.GetOrFetch(egCtx, msg.SessionID, msg.Content, func(fetchCtx context.Context) ([]common.LLMMessage, error) {
+		history, err = s.history.GetOrFetch(egCtx, msg.SessionID, msg.Content, func(fetchCtx context.Context) ([]*schema.Message, error) {
 			return adapter.FetchRemoteHistory(fetchCtx, msg.SessionID, msg.Content)
 		})
 		return err
@@ -345,8 +342,8 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = s.history.Append(bgCtx, msg.SessionID,
-				common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: msg.Content},
-				common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: hitAnswer},
+				schema.UserMessage(msg.Content),
+				schema.AssistantMessage(hitAnswer, nil),
 			)
 		})
 		return
@@ -381,7 +378,7 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	}
 
 	// 6. 分诊台预研判 (Triage)
-	var triageHistory []common.LLMMessage
+	var triageHistory []*schema.Message
 	if len(history) > 0 {
 		triageHistory = s.trimHistory(history, int(*global.Config().Ai.TriageMaxHistoryRounds))
 	}
@@ -392,7 +389,7 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	defer triageCancel()
 
 	//传入 triageCtx 与 triageHistory
-	triage, err := s.llm.Triage(triageCtx, msg.Content, triageHistory, triageQuestions, common.Sender{CustomAttributes: msg.CustomAttrs})
+	triage, err := s.llm.Triage(triageCtx, msg.Content, triageHistory, triageQuestions, common.Sender{CustomAttributes: msg.CustomAttrs, Identifier: msg.Identifier})
 
 	global.Log.Debugf("分诊台结果====%+v", triage)
 
@@ -423,8 +420,8 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				_ = s.history.Append(bgCtx, msg.SessionID,
-					common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: msg.Content},
-					common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: string(enum.ReplyMsgOffTopic)},
+					schema.UserMessage(msg.Content),
+					schema.AssistantMessage(string(enum.ReplyMsgOffTopic), nil),
 				)
 			})
 			return
@@ -440,8 +437,8 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				_ = s.history.Append(bgCtx, msg.SessionID,
-					common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: msg.Content},
-					common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: hitAnswer},
+					schema.UserMessage(msg.Content),
+					schema.AssistantMessage(hitAnswer, nil),
 				)
 			})
 			return
@@ -506,10 +503,10 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 	s.async.GoSafe(func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		toSave := make([]common.LLMMessage, 0, 2+len(intermediates))
-		toSave = append(toSave, common.LLMMessage{Role: openai.ChatMessageRoleUser, Content: msg.Content})
+		toSave := make([]*schema.Message, 0, 2+len(intermediates))
+		toSave = append(toSave, schema.UserMessage(msg.Content))
 		toSave = append(toSave, intermediates...)
-		toSave = append(toSave, common.LLMMessage{Role: openai.ChatMessageRoleAssistant, Content: llmResp.Reply})
+		toSave = append(toSave, schema.AssistantMessage(llmResp.Reply, nil))
 		_ = s.history.Append(bgCtx, msg.SessionID, toSave...)
 	})
 }
@@ -582,28 +579,30 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 }
 
 // trimHistory 根据配置的轮数倒序修剪历史记录，防止长对话导致的 Token 溢出
-func (s *chatService) trimHistory(history []common.LLMMessage, maxRounds int) []common.LLMMessage {
+// trimHistory 根据配置的轮数倒序修剪历史记录，防止长对话导致的 Token 溢出
+func (s *chatService) trimHistory(history []*schema.Message, maxRounds int) []*schema.Message {
 	if len(history) == 0 || maxRounds <= 0 {
-		return []common.LLMMessage{}
+		return []*schema.Message{}
 	}
 
-	result := make([]common.LLMMessage, 0, len(history))
+	result := make([]*schema.Message, 0, len(history))
 	rounds := 0
 
 	for _, msg := range slices.Backward(history) {
+		if msg == nil {
+			continue
+		}
 		if rounds >= maxRounds {
 			break
 		}
-		if msg.Role == openai.ChatMessageRoleUser {
+		if msg.Role == schema.User {
 			rounds++
 		}
 		result = append(result, msg)
 	}
 
-	// 由于是倒序遍历，需要再次翻转恢复原有的时间线顺序
-	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
-		result[i], result[j] = result[j], result[i]
-	}
+	// 恢复原有的时间线顺序
+	slices.Reverse(result)
 	return result
 }
 

@@ -21,7 +21,6 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
-	"github.com/sashabaranov/go-openai"
 	"github.com/sirupsen/logrus"
 	"github.com/twbworld/agent/model/config"
 )
@@ -446,10 +445,10 @@ func unwrapCallToolResult(raw string) (string, error) {
 			var isAssistant, isUser bool
 			if item.Annotations != nil {
 				for _, role := range item.Annotations.Audience {
-					switch role {
-					case openai.ChatMessageRoleAssistant:
+					switch schema.RoleType(role) {
+					case schema.Assistant:
 						isAssistant = true
-					case openai.ChatMessageRoleUser:
+					case schema.User:
 						isUser = true
 					}
 				}

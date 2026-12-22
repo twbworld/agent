@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
-	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/channel"
 	"github.com/twbworld/agent/internal/chatwoot"
@@ -23,10 +23,7 @@ import (
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	serviceCommon "github.com/twbworld/agent/service/common"
-	"golang.org/x/sync/errgroup"
 )
-
-type ctxKeyTriage struct{}
 
 // ChatService 定义会话消息核心编排服务接口
 type ChatService interface {
@@ -41,18 +38,22 @@ type chatService struct {
 	vector           VectorService
 	history          HistoryService
 	llm              LLMService
+	llmAvailable     func() bool
+	workflowOnce     func() (compose.Runnable[WorkflowInput, WorkflowOutput], error)
 	mu               sync.RWMutex
 	transferKeywords map[string]struct{}
 }
 
 func NewChatService(async serviceCommon.AsyncService, alert serviceCommon.AlertService, vector VectorService, history HistoryService, llm LLMService) ChatService {
 	s := &chatService{
-		async:   async,
-		alert:   alert,
-		vector:  vector,
-		history: history,
-		llm:     llm,
+		async:        async,
+		alert:        alert,
+		vector:       vector,
+		history:      history,
+		llm:          llm,
+		llmAvailable: func() bool { return global.LLMService != nil },
 	}
+	s.workflowOnce = sync.OnceValues(s.buildWorkflowGraph)
 	s.UpdateTransferKeywords(global.Config().Ai.TransferKeywords)
 	return s
 }
@@ -208,14 +209,14 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 
 	// 附件暂不支持AI处理，直接转人工
 	if msg.HasAttachments {
-		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, string(enum.ReplyMsgUnsupportedAttachment))
+		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgUnsupportedAttachment))
 		return
 	}
 
 	// 提示词过长保护，转人工处理
 	if maxLen := *global.Config().Ai.MaxPromptLength; maxLen > 0 && utf8.RuneCountInString(msg.Content) > int(maxLen) {
 		global.Log.Warnf("会话 %s 提问内容超长，转人工处理", msg.SessionID)
-		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, string(enum.ReplyMsgPromptTooLong))
+		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgPromptTooLong))
 		return
 	}
 
@@ -239,7 +240,7 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 	})
 }
 
-// processWorkflow 核心 Agent 对话编排流程 (命中词库 -> 宽限期 -> RAG检索 -> Triage分诊 -> ReAct生成)
+// processWorkflow 核心 Agent 对话编排流程（渠道前置守卫 -> Eino Graph -> 渠道后置输出与状态流转）
 func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -247,267 +248,145 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return
 			}
-			global.Log.Errorf("[processWorkflow] panic: %v", p)
+			if global.Log != nil {
+				global.Log.Errorf("[processWorkflow] panic: %v", p)
+			}
 			// 超时/崩溃时使用新 Context 保底兜底转人工
-			s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
+			s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, nil, string(enum.ReplyMsgTransferError))
 		}
 	}()
 
 	// 1. 快速路径：同步匹配预设知识库与转人工关键词
 	answer, isTransfer := s.matchCannedResponse(msg.Content)
 	if isTransfer {
-		s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman1)
+		s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman1, nil)
 		return
 	}
 	if answer != "" {
 		_ = adapter.SendText(ctx, msg.SessionID, answer)
-		s.async.GoSafe(func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.history.Append(bgCtx, msg.SessionID,
-				schema.UserMessage(msg.Content),
-				schema.AssistantMessage(answer, nil),
-			)
-		})
+		s.appendHistoryAsync(msg.SessionID,
+			schema.UserMessage(msg.Content),
+			schema.AssistantMessage(answer, nil),
+		)
 		return
 	}
 
-	// --- 2. 统筹判断：转人工宽限期与人工模式接管 ---
-	var isGracePeriodOverride bool
-	if global.RedisClient != nil {
-		transferGracePeriodKey := fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, msg.SessionID)
-		if global.RedisClient.Get(ctx, transferGracePeriodKey).Err() == nil {
-			global.Log.Debugf("会话 %s 处于转人工宽限期，AI将尝试处理新消息", msg.SessionID)
-			isGracePeriodOverride = true
-		} else if msg.Status == string(chatwoot.ConversationStatusOpen) {
-			humanModeKey := fmt.Sprintf("%s%s", redis.KeyPrefixHumanModeActive, msg.SessionID)
-			if global.RedisClient.Get(ctx, humanModeKey).Err() == nil {
-				global.Log.Debugf("会话 %s 处于人工模式宽限期内，AI跳过介入", msg.SessionID)
-				return
-			}
-
-			// 人工超时，AI自动接管
-			if err := adapter.SetSessionPending(ctx, msg.SessionID); err != nil {
-				global.Log.Errorf("尝试接管会话 %s 失败: %v", msg.SessionID, err)
-				return
-			}
-			global.Log.Debugf("会话 %s 人工宽限期已过，AI已成功接管", msg.SessionID)
-		}
-	} else if msg.Status == string(chatwoot.ConversationStatusOpen) {
-		// 无 Redis 的保底逻辑
-		global.Log.Debugf("会话 %s 处于人工客服接待中(open)，AI跳过介入", msg.SessionID)
+	// 2. 渠道前置守卫：转人工宽限期与人工模式接管
+	isGracePeriodOverride, shouldProceed := s.checkAndClaimSession(ctx, adapter, msg)
+	if !shouldProceed {
 		return
 	}
 
 	// 开启下游输入中状态指示
 	_ = adapter.SendTyping(ctx, msg.SessionID, true)
 
-	// 3. 并发双路 I/O：向量相似检索与会话上下文读取
-	var vectorResults []dao.SearchResult
-	var vectorErr error
-	var history []*schema.Message
-	eg, egCtx := errgroup.WithContext(ctx)
-
-	eg.Go(func() error {
-		var err error
-		vectorResults, err = s.vector.Search(egCtx, msg.Content)
-		if err != nil {
-			vectorErr = err
-		}
-		return nil
-	})
-	eg.Go(func() error {
-		var err error
-		history, err = s.history.GetOrFetch(egCtx, msg.SessionID, msg.Content, func(fetchCtx context.Context) ([]*schema.Message, error) {
+	// 3. 执行纯 Eino Graph 编排图（并发向量检索/历史拉取 -> 准备与直出判断 -> 分诊 -> ReAct）
+	out, err := s.executeWorkflow(ctx, WorkflowInput{
+		SessionID: msg.SessionID,
+		Content:   msg.Content,
+		Sender:    common.Sender{CustomAttributes: msg.CustomAttrs, Identifier: msg.Identifier},
+		FetchHistory: func(fetchCtx context.Context) ([]*schema.Message, error) {
 			return adapter.FetchRemoteHistory(fetchCtx, msg.SessionID, msg.Content)
-		})
-		return err
+		},
 	})
-
-	if err := eg.Wait(); err != nil || errors.Is(ctx.Err(), context.Canceled) {
-		return
-	}
-
-	if errors.Is(vectorErr, embedding.ErrEmbeddingDown) {
-		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
-		return
-	}
-
-	// 4. 向量高相似度置信度命中：跳过大型模型直接回复
-	if len(vectorResults) > 0 && vectorResults[0].Similarity >= global.Config().Ai.VectorSimilarityThreshold {
-		hitAnswer := vectorResults[0].Answer
-		global.Log.Debugf("会话 %s 向量相似度命中直接回答: %.4f", msg.SessionID, vectorResults[0].Similarity)
-		_ = adapter.SendText(ctx, msg.SessionID, hitAnswer)
-		s.async.GoSafe(func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.history.Append(bgCtx, msg.SessionID,
-				schema.UserMessage(msg.Content),
-				schema.AssistantMessage(hitAnswer, nil),
-			)
-		})
-		return
-	}
-
-	// --- 历史消息轮数修剪 ---
-	if *global.Config().Ai.ChatMaxHistoryRounds > 0 {
-		history = s.trimHistory(history, int(*global.Config().Ai.ChatMaxHistoryRounds))
-	}
-
-	if global.LLMService == nil {
-		global.Log.Debugf("会话 %s: LLM服务未启用，平滑转接人工客服", msg.SessionID)
-		s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
-		return
-	}
-
-	// 5. 统一过滤并构造 RAG 候选集 (同时供给分诊台参考与后续 ReAct 循环)
-	var refDocs []dao.SearchResult
-	for _, v := range vectorResults {
-		if v.Similarity >= global.Config().Ai.VectorSearchMinSimilarity {
-			refDocs = append(refDocs, v)
-		}
-	}
-
-	global.Log.Debugf("向量高相关结果====%+v", refDocs)
-
-	// 从高相关候选集中截取前 N 个问题提供给分诊台
-	var triageQuestions []string
-	limit := min(len(refDocs), int(*global.Config().Ai.TriageContextQuestions))
-	for _, v := range refDocs[:limit] {
-		triageQuestions = append(triageQuestions, v.Question)
-	}
-
-	// 6. 分诊台预研判 (Triage)
-	var triageHistory []*schema.Message
-	if len(history) > 0 {
-		triageHistory = s.trimHistory(history, int(*global.Config().Ai.TriageMaxHistoryRounds))
-	}
-
-	//分诊台独立的超时控制，防止小模型阻塞主链路
-	triageTimeout := time.Duration(global.Config().LLM.Triage.Timeout) * time.Second
-	triageCtx, triageCancel := context.WithTimeout(ctx, triageTimeout)
-	defer triageCancel()
-
-	//传入 triageCtx 与 triageHistory
-	triage, err := s.llm.Triage(triageCtx, msg.Content, triageHistory, triageQuestions, common.Sender{CustomAttributes: msg.CustomAttrs, Identifier: msg.Identifier})
-
-	global.Log.Debugf("分诊台结果====%+v", triage)
-
-	if errors.Is(err, llm.ErrLLMDown) {
-		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, string(enum.ReplyMsgTransferError))
-		return
-	}
-
-	if err == nil && triage != nil {
-		ctx = context.WithValue(ctx, ctxKeyTriage{}, triage)
-
-		// 用户明确转人工、检测到负向激动情绪 或 识别到极端紧急情况(Urgency)
-		if enum.TriageIntent(triage.Intent) == enum.TriageIntentRequestHuman {
-			s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman1)
-			return
-		} else if enum.TriageEmotion(triage.Emotion) == enum.TriageEmotionNegative {
-			s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman4)
-			return
-		} else if enum.TriageUrgency(triage.Urgency) == enum.TriageUrgencyHigh {
-			s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman6)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, errHistoryFetch) {
 			return
 		}
-
-		// 拦截闲聊/与商城业务无关话题
-		if enum.TriageIntent(triage.Intent) == enum.TriageIntentOffTopic {
-			_ = adapter.SendText(ctx, msg.SessionID, string(enum.ReplyMsgOffTopic))
-			s.async.GoSafe(func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = s.history.Append(bgCtx, msg.SessionID,
-					schema.UserMessage(msg.Content),
-					schema.AssistantMessage(string(enum.ReplyMsgOffTopic), nil),
-				)
-			})
-			return
+		if !errors.Is(err, embedding.ErrEmbeddingDown) && !errors.Is(err, llm.ErrLLMDown) && global.Log != nil {
+			global.Log.Errorf("会话 %s AI工作流执行异常: %v", msg.SessionID, err)
 		}
-		// 分诊台精准匹配预设回复 (MatchedQuestionIndex 对应 refDocs[:limit] 1-based 索引)
-		if triage.MatchedQuestionIndex > 0 && triage.MatchedQuestionIndex <= limit {
-			hitAnswer := refDocs[triage.MatchedQuestionIndex-1].Answer
-			global.Log.Debugf("[%s] 分诊台置信命中相关问题直接回答: [%s]", msg.Content, hitAnswer)
-			_ = adapter.SendText(ctx, msg.SessionID, hitAnswer)
-
-			// 命中分诊问题后，异步将用户提问及 AI 快速回答追加到历史上下文缓存中
-			s.async.GoSafe(func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = s.history.Append(bgCtx, msg.SessionID,
-					schema.UserMessage(msg.Content),
-					schema.AssistantMessage(hitAnswer, nil),
-				)
-			})
-			return
-		}
-	}
-
-	llmResp, intermediates, err := s.llm.RunReActLoop(ctx, &common.ChatRequest{
-		Content:      msg.Content,
-		Conversation: common.Conversation{ID: s.toUint(msg.SessionID)},
-	}, refDocs, history, common.Sender{CustomAttributes: msg.CustomAttrs, Identifier: msg.Identifier})
-
-	// global.Log.Debugf("ReActLLM结果===%s===%s===%t", llmResp.Reply, string(llmResp.TransferReason), llmResp.TransferToHuman)
-
-	if err != nil || llmResp == nil {
-		// 如果任务被新消息取代（Canceled），静默退出，不要发错误兜底转人工
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			global.Log.Debugf("会话 %s 的AI任务被主动取消，静默退出", msg.SessionID)
-			return
-		}
-
-		reason := enum.TransferToHuman2
-		if err == nil {
-			reason = enum.TransferToHuman5
-		}
-		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, reason, string(enum.ReplyMsgTransferError))
+		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman2, nil, string(enum.ReplyMsgTransferError))
 		return
 	}
 
-	// ReAct主动触发转人工工具
-	if llmResp.TransferToHuman {
-		s.transferToHuman(ctx, adapter, msg.SessionID, cmp.Or(llmResp.TransferReason, enum.TransferToHuman5))
+	// 4. 渠道后置处理：依据编排结果执行发送、宽限期状态改回或转人工
+	switch out.Action {
+	case workflowActionAbort:
 		return
+	case workflowActionTransfer:
+		transferCtx := ctx
+		if out.UseWithoutCancel {
+			transferCtx = context.WithoutCancel(ctx)
+		}
+		if out.TransferReply != "" {
+			s.transferToHuman(transferCtx, adapter, msg.SessionID, out.TransferReason, out.Triage, out.TransferReply)
+		} else {
+			s.transferToHuman(transferCtx, adapter, msg.SessionID, out.TransferReason, out.Triage)
+		}
+	case workflowActionReply:
+		_ = adapter.SendText(ctx, msg.SessionID, out.Reply)
+
+		// 如果在宽限期内 AI 成功处理并回复，则将会话状态安全地改回机器人(pending)
+		if out.ResetPending && isGracePeriodOverride {
+			s.resetSessionPendingAsync(adapter, msg.SessionID)
+		}
+
+		// 异步原子追加完整上下文至 Redis
+		toSave := make([]*schema.Message, 0, 2+len(out.Intermediates))
+		toSave = append(toSave, schema.UserMessage(msg.Content))
+		toSave = append(toSave, out.Intermediates...)
+		toSave = append(toSave, schema.AssistantMessage(out.Reply, nil))
+		s.appendHistoryAsync(msg.SessionID, toSave...)
+	}
+}
+
+// checkAndClaimSession 处理转人工宽限期与人工模式接管判定，返回 (是否命中转人工宽限期覆盖, 是否允许 AI 继续处理)
+func (s *chatService) checkAndClaimSession(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage) (bool, bool) {
+	if global.RedisClient == nil {
+		if msg.Status == string(chatwoot.ConversationStatusOpen) {
+			// 无 Redis 的保底逻辑
+			global.Log.Debugf("会话 %s 处于人工客服接待中(open)，AI跳过介入", msg.SessionID)
+			return false, false
+		}
+		return false, true
 	}
 
-	// LLM幻觉/空回复兜底拦截
-	if llmResp.Reply == "" {
-		global.Log.Warnf("会话 %s LLM返回空回复，兜底转人工", msg.SessionID)
-		// 使用 WithoutCancel 防止原 ctx 已超时导致转人工API调用失败
-		s.transferToHuman(context.WithoutCancel(ctx), adapter, msg.SessionID, enum.TransferToHuman5, string(enum.ReplyMsgTransferError))
-		return
+	transferGracePeriodKey := fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, msg.SessionID)
+	if global.RedisClient.Get(ctx, transferGracePeriodKey).Err() == nil {
+		global.Log.Debugf("会话 %s 处于转人工宽限期，AI将尝试处理新消息", msg.SessionID)
+		return true, true
 	}
 
-	// 6. 发送最终回复
-	_ = adapter.SendText(ctx, msg.SessionID, llmResp.Reply)
+	if msg.Status == string(chatwoot.ConversationStatusOpen) {
+		humanModeKey := fmt.Sprintf("%s%s", redis.KeyPrefixHumanModeActive, msg.SessionID)
+		if global.RedisClient.Get(ctx, humanModeKey).Err() == nil {
+			global.Log.Debugf("会话 %s 处于人工模式宽限期内，AI跳过介入", msg.SessionID)
+			return false, false
+		}
 
-	// 7. 如果在宽限期内AI成功处理并回复，则将会话状态安全地改回机器人(pending)
-	if isGracePeriodOverride {
-		s.async.GoSafe(func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if global.RedisClient != nil {
-				key := fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, msg.SessionID)
-				if global.RedisClient.Get(bgCtx, key).Err() == nil {
-					_ = adapter.SetSessionPending(bgCtx, msg.SessionID)
-					global.Log.Debugf("在宽限期内AI成功响应，已将会话 %s 状态改回 pending", msg.SessionID)
-				}
-			}
-		})
+		// 人工超时，AI自动接管
+		if err := adapter.SetSessionPending(ctx, msg.SessionID); err != nil {
+			global.Log.Errorf("尝试接管会话 %s 失败: %v", msg.SessionID, err)
+			return false, false
+		}
+		global.Log.Debugf("会话 %s 人工宽限期已过，AI已成功接管", msg.SessionID)
 	}
+	return false, true
+}
 
-	// 7. 异步原子追加完整上下文至 Redis
+func (s *chatService) resetSessionPendingAsync(adapter channel.Adapter, sessionID string) {
 	s.async.GoSafe(func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		toSave := make([]*schema.Message, 0, 2+len(intermediates))
-		toSave = append(toSave, schema.UserMessage(msg.Content))
-		toSave = append(toSave, intermediates...)
-		toSave = append(toSave, schema.AssistantMessage(llmResp.Reply, nil))
-		_ = s.history.Append(bgCtx, msg.SessionID, toSave...)
+		if global.RedisClient != nil {
+			key := fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, sessionID)
+			if global.RedisClient.Get(bgCtx, key).Err() == nil {
+				_ = adapter.SetSessionPending(bgCtx, sessionID)
+				global.Log.Debugf("在宽限期内AI成功响应，已将会话 %s 状态改回 pending", sessionID)
+			}
+		}
+	})
+}
+
+func (s *chatService) appendHistoryAsync(sessionID string, messages ...*schema.Message) {
+	if len(messages) == 0 {
+		return
+	}
+	s.async.GoSafe(func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.history.Append(bgCtx, sessionID, messages...)
 	})
 }
 
@@ -520,7 +399,7 @@ var noGracePeriodReasons = []enum.TransferToHuman{
 }
 
 // transferToHuman 统一封装转人工操作：判定文案、冷却控制、激活宽限期并变更渠道会话状态
-func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapter, sessionID string, reason enum.TransferToHuman, replyMsg ...string) {
+func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapter, sessionID string, reason enum.TransferToHuman, triage *common.TriageResult, replyMsg ...string) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		global.Log.Debugf("会话 %s 任务被主动取消（非超时），跳过转人工操作", sessionID)
 		return
@@ -539,7 +418,7 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 
 	// 3. 确定面向客户的提示文案：解耦宽限期判断，精准区分业务场景
 	userMsg := ""
-	isExplicitRequest := false // [新增] 标识是否为用户主动诉求
+	isExplicitRequest := false // 标识是否为用户主动诉求
 	if len(replyMsg) > 0 && replyMsg[0] != "" {
 		userMsg = replyMsg[0]
 	} else if reason == enum.TransferToHuman1 || reason == enum.TransferToHuman4 {
@@ -568,7 +447,7 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 	}
 
 	note := string(reason)
-	if triage, ok := ctx.Value(ctxKeyTriage{}).(*common.TriageResult); ok && triage != nil {
+	if triage != nil {
 		note = fmt.Sprintf("%s【%s】【%s】【%s】", reason, triage.Intent, triage.Urgency, triage.Emotion)
 	}
 

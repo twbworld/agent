@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	einoindexer "github.com/cloudwego/eino/components/indexer"
+	einoretriever "github.com/cloudwego/eino/components/retriever"
 	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/vector"
@@ -35,27 +38,64 @@ type SearchResult struct {
 
 type VectorDB struct{}
 
-// BatchUpsert 将 Eino 文档批量写入向量数据库（自动完成向量化）
-func (d *VectorDB) BatchUpsert(ctx context.Context, documents []*schema.Document) (int, error) {
+// NewVectorIndexer 返回实现 Eino indexer.Indexer 接口的向量索引器，可直接接入 compose.Graph
+func NewVectorIndexer() einoindexer.Indexer {
+	return &VectorDB{}
+}
+
+func (d *VectorDB) GetType() string {
+	return "VectorDB"
+}
+
+func (d *VectorDB) IsCallbacksEnabled() bool {
+	// 实际回调由底层 vector.Service 返回的原生 Indexer 统一触发，避免双倍上报
+	return true
+}
+
+// Store 实现 Eino indexer.Indexer 接口，将文档批量写入向量数据库（自动完成向量化）
+func (d *VectorDB) Store(ctx context.Context, documents []*schema.Document, opts ...einoindexer.Option) ([]string, error) {
 	if global.VectorDB == nil || global.EmbeddingService == nil || len(documents) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	var vectorDim int
-	if dim := global.Config().LLMEmbedding.Dimensions; dim != nil && *dim > 0 {
-		vectorDim = *dim
+	var batchTimeout int64
+	if cfg := global.Config(); cfg != nil {
+		if dim := cfg.LLMEmbedding.Dimensions; dim != nil && *dim > 0 {
+			vectorDim = *dim
+		}
+		batchTimeout = cfg.LLMEmbedding.BatchTimeout
 	}
 
-	ids, err := global.VectorDB.Upsert(ctx, vector.UpsertRequest{
+	storeCtx := ctx
+	if batchTimeout > 0 {
+		var cancel context.CancelFunc
+		storeCtx, cancel = context.WithTimeout(ctx, time.Duration(batchTimeout)*time.Second)
+		defer cancel()
+	}
+
+	idx, err := global.VectorDB.Indexer(storeCtx, vector.IndexerConfig{
 		Collection: enum.VectorCollectionName,
-		Documents:  documents,
 		Embedder:   global.EmbeddingService,
 		VectorDim:  vectorDim,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("批量更新/插入文档到向量数据库失败: %w", err)
+		return nil, fmt.Errorf("初始化向量索引器失败: %w", err)
 	}
 
+	ids, err := idx.Store(storeCtx, documents, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("批量更新/插入文档到向量数据库失败: %w", err)
+	}
+	return ids, nil
+}
+
+// BatchUpsert 将 Eino 文档批量写入向量数据库（保留兼容接口）
+func (d *VectorDB) BatchUpsert(ctx context.Context, documents []*schema.Document) (int, error) {
+	ids, err := d.Store(ctx, documents)
+	if err != nil {
+		return 0, err
+	}
 	return len(ids), nil
 }
 
@@ -112,13 +152,23 @@ func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreT
 		scoreThreshold = 0.1
 	}
 
-	docs, err := global.VectorDB.Search(ctx, vector.SearchRequest{
+	threshold := float64(scoreThreshold)
+	ret, err := global.VectorDB.Retriever(ctx, vector.RetrieverConfig{
 		Collection:     enum.VectorCollectionName,
-		Query:          query,
 		Embedder:       global.EmbeddingService,
 		TopK:           int(limit),
-		ScoreThreshold: new(float64(scoreThreshold)),
+		ScoreThreshold: new(threshold),
 	})
+	if err != nil {
+		return nil, fmt.Errorf("初始化向量检索器失败: %w", err)
+	}
+
+	docs, err := ret.Retrieve(
+		ctx,
+		query,
+		einoretriever.WithTopK(int(limit)),
+		einoretriever.WithScoreThreshold(threshold),
+	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -152,7 +202,9 @@ func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreT
 		}
 
 		if answer == "" {
-			global.Log.Warnf("无法从元数据中解析回答: %v", doc.MetaData)
+			if global.Log != nil {
+				global.Log.Warnf("无法从元数据中解析回答: %v", doc.MetaData)
+			}
 			continue
 		}
 

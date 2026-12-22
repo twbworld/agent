@@ -6,8 +6,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -24,10 +22,7 @@ import (
 
 type toolCtxKey uint8
 
-const (
-	convIDKey toolCtxKey = iota + 1
-	transferSignalKey
-)
+const convIDKey toolCtxKey = 1
 
 // WithConversationID 将会话 ID 注入 context，解耦业务字段与通用工具执行签名
 func WithConversationID(ctx context.Context, convID uint) context.Context {
@@ -37,38 +32,6 @@ func WithConversationID(ctx context.Context, convID uint) context.Context {
 func getConversationID(ctx context.Context) (uint, bool) {
 	id, ok := ctx.Value(convIDKey).(uint)
 	return id, ok
-}
-
-// TransferSignal 承载单次 ReAct 循环内的转人工中断信号
-type TransferSignal struct {
-	triggered atomic.Bool
-	mu        sync.Mutex
-	reason    enum.TransferToHuman
-}
-
-func WithTransferSignal(ctx context.Context) (context.Context, *TransferSignal) {
-	s := &TransferSignal{}
-	return context.WithValue(ctx, transferSignalKey, s), s
-}
-
-func (s *TransferSignal) Set(reason enum.TransferToHuman) {
-	s.mu.Lock()
-	s.reason = reason
-	s.mu.Unlock()
-	s.triggered.Store(true)
-}
-
-func (s *TransferSignal) IsTriggered() bool {
-	return s != nil && s.triggered.Load()
-}
-
-func (s *TransferSignal) Reason() enum.TransferToHuman {
-	if s == nil {
-		return ""
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.reason
 }
 
 // ToolManagerConfig 定义本地与 MCP 工具管理器的外部依赖（支持热重载与单测 Mock）
@@ -95,6 +58,11 @@ type toolManager struct {
 
 type toolMessageResult struct {
 	Message string `json:"message"`
+}
+
+type transferToolResult struct {
+	Message string               `json:"message"`
+	Reason  enum.TransferToHuman `json:"reason"`
 }
 
 func NewToolManager(cfg ToolManagerConfig) ToolManager {
@@ -126,12 +94,12 @@ func (m *toolManager) initLocalTools() []tool.BaseTool {
 			},
 		}),
 	}
-	transferTool := utils.NewTool(transferInfo, func(ctx context.Context, input common.ToolArgsTransfer) (toolMessageResult, error) {
+	transferTool := utils.NewTool(transferInfo, func(_ context.Context, input common.ToolArgsTransfer) (transferToolResult, error) {
 		reason := cmp.Or(enum.TransferToHuman(input.Reason), enum.TransferToHuman5)
-		if sig, ok := ctx.Value(transferSignalKey).(*TransferSignal); ok && sig != nil {
-			sig.Set(reason)
-		}
-		return toolMessageResult{Message: "已触发转人工流程"}, nil
+		return transferToolResult{
+			Message: "已触发转人工流程",
+			Reason:  reason,
+		}, nil
 	})
 
 	noteTool, err := utils.InferTool(

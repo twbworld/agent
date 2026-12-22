@@ -1,11 +1,16 @@
 package user
 
 import (
+	"cmp"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"slices"
+	"strings"
 
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/middlewares/patchtoolcalls"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 	"github.com/twbworld/agent/dao"
@@ -142,20 +147,32 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, errors.New("请求参数不能为空")
 	}
 
+	// 1. 准备上下文与基础组件
+	// 将会话 ID 写入 ctx，供 add_private_note 等工具内部读取，无需暴露给大模型
 	if req.Conversation.ID != 0 {
 		ctx = WithConversationID(ctx, req.Conversation.ID)
 	}
-	ctx, transferSignal := WithTransferSignal(ctx)
 
+	// 获取主模型（agent 角色）
+	chatModel, err := global.LLMService.ChatModel(enum.LLMRoleAgent)
+	if err != nil {
+		return nil, nil, fmt.Errorf("获取Agent模型实例失败: %w", err)
+	}
+
+	// 装配本地+MCP工具，并挂载参数防注入、结果截断、异常兜底等工具中间件
 	tools, err := s.tools.BuildAgentTools(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("装配工具列表失败: %w", err)
 	}
 	tnCfg := s.tools.BuildToolsNodeConfig(ctx, tools, sender)
 
-	maxRounds := int(*global.Config().Ai.MaxReActRounds)
+	// 最大循环轮数
+	maxRounds := 5
+	if cfg := global.Config(); cfg != nil && cfg.Ai.MaxReActRounds != nil && *cfg.Ai.MaxReActRounds > 0 {
+		maxRounds = int(*cfg.Ai.MaxReActRounds)
+	}
 
-	// 能够确保后续工具调用的 N 个回合之间始终保持绝对连贯且越来越长的 KV 前缀，实现 100% 缓存命中。
+	// 2. 格式化提示词（保留 KV Cache 前缀顺序：System -> 历史记录 -> 当前输入）
 	messages, err := s.prompts.FormatAgent(ctx, llm.AgentPromptInput{
 		Content:       req.Content,
 		History:       history,
@@ -167,44 +184,173 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, fmt.Errorf("格式化Agent提示词失败: %w", err)
 	}
 
-	chatReq := &llm.ChatRequest{
-		Role:            enum.LLMRoleAgent,
-		Messages:        messages,
-		Tools:           tools,
-		ToolsNodeConfig: &tnCfg,
-		MaxRounds:       maxRounds,
-		ShouldStop: func(_ context.Context, _ []*schema.Message) bool {
-			return transferSignal.IsTriggered()
+	// 3. 配置高可用中间件与容灾策略
+	// 用于修复的中间件：若历史记录里残留“模型调用了工具但没收到结果”的半截记录（如并发中断），会自动补全一条 tool 消息，防止大模型接口直接报错
+	patchMW, err := patchtoolcalls.New(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("初始化PatchToolCalls中间件失败: %w", err)
+	}
+
+	// 故障转移（Failover）：主模型彻底不可用时，按优先级依次切换备选模型
+	var failoverCfg *adk.ModelFailoverConfig[*schema.Message]
+	if failoverModels := global.LLMService.FailoverModels(enum.LLMRoleAgent); len(failoverModels) > 0 {
+		failoverCfg = &adk.ModelFailoverConfig[*schema.Message]{
+			MaxRetries: uint(len(failoverModels)),
+			ShouldFailover: func(ctx context.Context, outputMessage *schema.Message, outputErr error) bool {
+				// 如果是业务主动取消（如用户发新消息顶替旧任务），不切换模型，直接结束
+				if ctx.Err() != nil || errors.Is(outputErr, context.Canceled) {
+					return false
+				}
+				// 主模型报错或返回空内容时，触发切换
+				return outputErr != nil || isEmptyModelOutput(outputMessage)
+			},
+			GetFailoverModel: func(_ context.Context, failoverCtx *adk.FailoverContext[*schema.Message]) (model.BaseModel[*schema.Message], []*schema.Message, error) {
+				// FailoverAttempt 从 1 开始计数，减 1 对应备选列表下标
+				idx := int(failoverCtx.FailoverAttempt) - 1
+				if idx < 0 || idx >= len(failoverModels) {
+					return nil, nil, failoverCtx.LastErr
+				}
+				return failoverModels[idx], nil, nil
+			},
+		}
+	}
+
+	// 4. 组装 ADK ReAct Agent 并启动执行
+	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Name:        "customer_service_agent",
+		Description: "面向商城用户的智能客服 ReAct Agent",
+		Model:       chatModel,
+		// 注意：这里故意不填 Instruction，直接把上面 FormatAgent 拼好的 messages 喂给模型，
+		// 避免 ADK 二次修改或解析提示词，保证 KV Cache 缓存结构不变
+		ToolsConfig: adk.ToolsConfig{
+			ToolsNodeConfig: tnCfg,
+			// 声明“直返工具”：一旦模型调用 transfer_to_human，工具执行完后立刻终止循环，
+			// 不再把工具结果送回给模型继续思考
+			ReturnDirectly: map[string]bool{
+				string(enum.ToolTransferToHuman): true,
+			},
 		},
+		MaxIterations: maxRounds,
+		Handlers:      []adk.ChatModelAgentMiddleware{patchMW},
+		// 单次同模型重试策略：瞬时报错或模型抽风返回空内容时，最多重试 2 次
+		ModelRetryConfig: &adk.ModelRetryConfig{
+			MaxRetries: 2,
+			ShouldRetry: func(ctx context.Context, retryCtx *adk.TypedRetryContext[*schema.Message]) *adk.TypedRetryDecision[*schema.Message] {
+				// 主动取消不重试
+				if ctx.Err() != nil || errors.Is(retryCtx.Err, context.Canceled) {
+					return &adk.TypedRetryDecision[*schema.Message]{Retry: false}
+				}
+				if retryCtx.Err != nil {
+					return &adk.TypedRetryDecision[*schema.Message]{
+						Retry:        true,
+						RejectReason: retryCtx.Err.Error(),
+					}
+				}
+				if isEmptyModelOutput(retryCtx.OutputMessage) {
+					return &adk.TypedRetryDecision[*schema.Message]{
+						Retry:        true,
+						RejectReason: "empty model output",
+					}
+				}
+				return &adk.TypedRetryDecision[*schema.Message]{Retry: false}
+			},
+		},
+		// 当主模型彻底失败（包括 ModelRetryConfig 重试耗尽抛出 RetryExhaustedError 后仍失败）时，按优先级切换成备选模型继续执行。
+		ModelFailoverConfig: failoverCfg,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("初始化ChatModelAgent失败: %w", err)
 	}
 
-	finalMsgs, err := global.LLMService.ChatAuto(ctx, chatReq)
-	originalLen := len(messages)
-	var intermediates []*schema.Message
-	if len(finalMsgs) > originalLen {
-		// 拷贝切片，避免长生命周期引用前置 prompt/history 底层数组导致内存泄漏
-		intermediates = slices.Clone(finalMsgs[originalLen:])
+	// 用 Runner 驱动 Agent 运行（关闭流式，等待每步完整产出）
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent:           agent,
+		EnableStreaming: false,
+	})
+
+	// 5. 消费 Runner 产出的事件流（每步模型回复、工具执行结果都会作为事件吐出）
+	iter := runner.Run(ctx, messages)
+	var (
+		intermediates     []*schema.Message // 只记录本轮 ReAct 新产生的中间消息（不含输入的 prompt/history）
+		transferTriggered bool
+		transferReason    enum.TransferToHuman
+		runErr            error
+	)
+
+	for {
+		event, ok := iter.Next()
+		if !ok {
+			break // 必须读到迭代器彻底关闭，防止内部后台协程泄漏
+		}
+		if event == nil {
+			continue
+		}
+		if event.Err != nil {
+			// WillRetryError 只是“即将重试”的状态通知，不是最终报错，记日志后跳过即可
+			var willRetry *adk.WillRetryError
+			if errors.As(event.Err, &willRetry) {
+				if global.Log != nil {
+					global.Log.Warnf("会话 %d LLM调用触发重试: %v", req.Conversation.ID, event.Err)
+				}
+				continue
+			}
+			// 记录首个真正致命的错误，继续把迭代器排空后再处理
+			if runErr == nil {
+				runErr = event.Err
+			}
+			continue
+		}
+		if event.Output == nil || event.Output.MessageOutput == nil {
+			continue
+		}
+
+		// 从事件中提取新产生的单条消息（可能是 Assistant 调用工具，也可能是 Tool 返回结果）
+		mv := event.Output.MessageOutput
+		msg, msgErr := mv.GetMessage()
+		if msgErr != nil {
+			if runErr == nil {
+				runErr = msgErr
+			}
+			continue
+		}
+		if msg == nil {
+			continue
+		}
+
+		intermediates = append(intermediates, msg)
+
+		// 如果该条消息是转人工工具的直接返回结果，记录触发标志并解析具体原因
+		if mv.Role == schema.Tool && cmp.Or(msg.ToolName, mv.ToolName) == string(enum.ToolTransferToHuman) {
+			transferTriggered = true
+			transferReason = extractTransferReason(msg.Content)
+		}
 	}
 
-	// 处理兜底强制退出
-	if errors.Is(err, llm.ErrMaxRoundsExceeded) {
-		global.Log.Warnf("会话 %d 超出了 ReAct 循环最大次数，强制兜底转人工。", req.Conversation.ID)
+	// 6. 汇总最终结果并返回给 chat.go
+	// 超出最大思考轮数仍未完成，按“无法处理”兜底转人工
+	if errors.Is(runErr, adk.ErrExceedMaxIterations) {
+		if global.Log != nil {
+			global.Log.Warnf("会话 %d 超出了 ReAct 循环最大次数，强制兜底转人工。", req.Conversation.ID)
+		}
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
 			TransferReason:  enum.TransferToHuman5,
 		}, intermediates, nil
-	} else if err != nil {
-		return nil, intermediates, fmt.Errorf("调用LLM失败: %w", err)
+	}
+	if runErr != nil {
+		return nil, intermediates, fmt.Errorf("调用LLM失败: %w", runErr)
 	}
 
-	if transferSignal.IsTriggered() {
+	// 命中转人工工具，直接通知外层执行转接
+	if transferTriggered {
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
-			TransferReason:  transferSignal.Reason(),
+			TransferReason:  cmp.Or(transferReason, enum.TransferToHuman5),
 		}, intermediates, nil
 	}
 
-	// 提取最终回复并剥离末尾助手消息，避免与 chat.go 追加逻辑重复写入历史
+	// 正常回复：把最后一条纯文本助手消息拆出来作为 Reply，并从 intermediates 末尾移除；
+	// 这样 chat.go 后续把 [用户提问 + intermediates + Reply] 写入历史时，最终回复不会重复存两遍
 	var finalReply string
 	if n := len(intermediates); n > 0 {
 		lastMsg := intermediates[n-1]
@@ -219,6 +365,22 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		TransferToHuman: false,
 		Reply:           finalReply,
 	}, intermediates, nil
+}
+
+// isEmptyModelOutput 判断模型是否返回了无意义的空消息（既没说话，也没调用工具）
+func isEmptyModelOutput(msg *schema.Message) bool {
+	return msg == nil || (strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0)
+}
+
+// extractTransferReason 从转人工工具返回的 JSON 字符串中解析具体转人工原因
+func extractTransferReason(content string) enum.TransferToHuman {
+	var res struct {
+		Reason enum.TransferToHuman `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(content), &res); err == nil && res.Reason != "" {
+		return res.Reason
+	}
+	return enum.TransferToHuman5
 }
 
 func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {

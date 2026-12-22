@@ -10,13 +10,15 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/callbacks"
 	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+	"github.com/sirupsen/logrus"
 	"github.com/twbworld/agent/model/enum"
 )
 
@@ -35,19 +37,7 @@ var (
 	_ components.Checker         = (*roleChatModel)(nil)
 )
 
-type ChatRequest struct {
-	Role            enum.LLMRole    // 指定模型角色以区分不同的任务槽位(Triage/Agent/Summary)
-	Messages        []*schema.Message // 包含系统提示词、上下文历史以及当前最新输入/工具反馈
-	Tools           []tool.BaseTool // 可选：如果不为空，则启用原生 Tool Calling 工具调用
-	SchemaName      enum.SchemaName // 可选：如果不为空，则启用 Structured Outputs(结构化输出)
-	Schema          any             // 对应的 JSON Schema 定义
-	Strict          bool            // Structured Outputs 的严格模式开关(约束Response的`message.content`文本格式, 如json)
-	Temperature     *float32        // LLM热度
-	DisableThinking bool            // 是否在底层API关闭LLM思考过程(thinking模式)
-}
-
 type Service interface {
-	Chat(ctx context.Context, req *ChatRequest) (*schema.Message, error)
 	// ChatModel 按角色获取已适配可观测性与输出清洗的 ToolCallingChatModel 实例
 	ChatModel(role enum.LLMRole) (model.ToolCallingChatModel, error)
 	// FailoverModels 获取指定角色可用的备选（Failover）模型列表（按优先级确定性排序）
@@ -67,6 +57,35 @@ func WithFailoverModels(role enum.LLMRole, models ...model.ToolCallingChatModel)
 			c.failovers[role] = append(c.failovers[role], wrapRoleModel(role, m))
 		}
 	}
+}
+
+type roleModelOptions struct {
+	disableThinking bool
+	structured      *structuredOutputSpec
+}
+
+type structuredOutputSpec struct {
+	name   enum.SchemaName
+	schema any
+	strict bool
+}
+
+// WithDisableThinking 关闭兼容端点的思考过程（enable_thinking=false）
+func WithDisableThinking() model.Option {
+	return model.WrapImplSpecificOptFn(func(o *roleModelOptions) {
+		o.disableThinking = true
+	})
+}
+
+// WithStructuredOutput 为单次请求启用 Structured Outputs（response_format=json_schema）
+func WithStructuredOutput(name enum.SchemaName, jsonSchema any, strict bool) model.Option {
+	return model.WrapImplSpecificOptFn(func(o *roleModelOptions) {
+		o.structured = &structuredOutputSpec{
+			name:   name,
+			schema: jsonSchema,
+			strict: strict,
+		}
+	})
 }
 
 type client struct {
@@ -182,67 +201,164 @@ func (c *client) pickModel(role enum.LLMRole) (*roleChatModel, error) {
 	return nil, errors.New("未找到指定角色的LLM实例")
 }
 
-func (c *client) Chat(ctx context.Context, req *ChatRequest) (*schema.Message, error) {
-	if req == nil || len(req.Messages) == 0 {
-		return nil, errors.New("LLM请求参数或消息不能为空")
+// StructuredRunnerOption 定义结构化输出编排执行器的可选配置
+type StructuredRunnerOption[T any] func(*StructuredRunner[T])
+
+// WithPostProcess 追加结构化结果后处理/校验 Lambda（入参 T，出参 T）
+func WithPostProcess[T any](fn func(context.Context, T) (T, error)) StructuredRunnerOption[T] {
+	return func(r *StructuredRunner[T]) {
+		if fn != nil {
+			r.post = compose.InvokableLambda(fn)
+		}
+	}
+}
+
+// WithStructuredRetries 设置主模型调用或解析失败时的重试次数（默认 1）
+func WithStructuredRetries[T any](maxRetries int) StructuredRunnerOption[T] {
+	return func(r *StructuredRunner[T]) {
+		if maxRetries >= 0 {
+			r.maxRetries = maxRetries
+		}
+	}
+}
+
+// WithStructuredLogger 注入日志器，用于记录重试与 Failover 告警
+func WithStructuredLogger[T any](log *logrus.Logger) StructuredRunnerOption[T] {
+	return func(r *StructuredRunner[T]) {
+		r.log = log
+	}
+}
+
+// StructuredRunner 基于 Eino compose.Chain 封装结构化输出链路（ChatModel -> 输出清洗 -> MessageParser -> 后处理），
+// 并提供主模型重试与跨模型 Failover 容灾能力
+type StructuredRunner[T any] struct {
+	role       enum.LLMRole
+	parser     schema.MessageParser[T]
+	post       *compose.Lambda
+	maxRetries int
+	log        *logrus.Logger
+
+	mu     sync.RWMutex
+	chains map[model.BaseChatModel]compose.Runnable[[]*schema.Message, T]
+}
+
+// NewStructuredRunner 创建结构化输出编排执行器
+func NewStructuredRunner[T any](role enum.LLMRole, parser schema.MessageParser[T], opts ...StructuredRunnerOption[T]) *StructuredRunner[T] {
+	r := &StructuredRunner[T]{
+		role:       role,
+		parser:     parser,
+		maxRetries: 1,
+		chains:     make(map[model.BaseChatModel]compose.Runnable[[]*schema.Message, T], 4),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
+}
+
+// Run 执行结构化输出链路；当主模型调用失败、输出为空或 JSON 解析异常时自动重试并按优先级 Failover
+func (r *StructuredRunner[T]) Run(ctx context.Context, svc Service, messages []*schema.Message, opts ...model.Option) (T, error) {
+	var zero T
+	if r == nil || r.parser == nil {
+		return zero, errors.New("StructuredRunner未初始化")
+	}
+	if svc == nil {
+		return zero, errors.New("LLM客户端未初始化")
+	}
+	if len(messages) == 0 {
+		return zero, errors.New("LLM请求消息不能为空")
 	}
 
-	chatModel, err := c.pickModel(req.Role)
+	primary, err := svc.ChatModel(r.role)
+	if err != nil {
+		return zero, err
+	}
+	failovers := svc.FailoverModels(r.role)
+
+	candidates := make([]model.ToolCallingChatModel, 0, 1+len(failovers))
+	candidates = append(candidates, primary)
+	candidates = append(candidates, failovers...)
+
+	var invokeOpts []compose.Option
+	if len(opts) > 0 {
+		invokeOpts = []compose.Option{compose.WithChatModelOption(opts...)}
+	}
+
+	var lastErr error
+	for idx, cm := range candidates {
+		attempts := 1
+		if idx == 0 {
+			attempts += r.maxRetries
+		}
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if ctx.Err() != nil {
+				return zero, ctx.Err()
+			}
+			runnable, compileErr := r.getOrCompile(cm)
+			if compileErr != nil {
+				return zero, fmt.Errorf("编译结构化Chain失败: %w", compileErr)
+			}
+
+			out, runErr := runnable.Invoke(ctx, messages, invokeOpts...)
+			if runErr == nil {
+				return out, nil
+			}
+			if errors.Is(runErr, context.Canceled) || ctx.Err() != nil {
+				return zero, runErr
+			}
+			lastErr = runErr
+
+			if r.log != nil {
+				if attempt < attempts {
+					r.log.Warnf("[LLM][%s] 结构化生成异常，准备第%d次重试: %v", r.role, attempt, runErr)
+				} else if idx+1 < len(candidates) {
+					r.log.Warnf("[LLM][%s] 模型调用/解析失败，切换备选模型(%d/%d): %v", r.role, idx+1, len(failovers), runErr)
+				}
+			}
+		}
+	}
+
+	return zero, lastErr
+}
+
+func (r *StructuredRunner[T]) getOrCompile(cm model.BaseChatModel) (compose.Runnable[[]*schema.Message, T], error) {
+	r.mu.RLock()
+	if cached, ok := r.chains[cm]; ok {
+		r.mu.RUnlock()
+		return cached, nil
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cached, ok := r.chains[cm]; ok {
+		return cached, nil
+	}
+
+	chain := compose.NewChain[[]*schema.Message, T]()
+	chain.
+		AppendChatModel(cm).
+		AppendLambda(compose.InvokableLambda(stripCodeFenceMessage), compose.WithNodeName("strip_code_fence")).
+		AppendLambda(compose.MessageParser(r.parser), compose.WithNodeName("message_parser"))
+	if r.post != nil {
+		chain.AppendLambda(r.post, compose.WithNodeName("post_process"))
+	}
+
+	runnable, err := chain.Compile(context.Background(), compose.WithGraphName("structured_"+string(r.role)))
 	if err != nil {
 		return nil, err
 	}
-
-	var opts []model.Option
-	if req.Temperature != nil && *req.Temperature > 0 {
-		opts = append(opts, model.WithTemperature(*req.Temperature))
+	// 防止配置热重载后旧模型实例长期滞留缓存
+	if len(r.chains) >= 16 {
+		clear(r.chains)
 	}
-
-	// 装载 Tool Calling
-	if len(req.Tools) > 0 {
-		toolInfos := make([]*schema.ToolInfo, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			if t == nil {
-				continue
-			}
-			info, infoErr := t.Info(ctx)
-			if infoErr != nil {
-				return nil, fmt.Errorf("获取工具元数据失败: %w", infoErr)
-			}
-			toolInfos = append(toolInfos, info)
-		}
-		if len(toolInfos) > 0 {
-			opts = append(opts, model.WithTools(toolInfos))
-		}
-	}
-
-	// 合并扩展字段：单次 WithExtraFields 调用避免多处覆盖
-	extraFields := make(map[string]any, 2)
-	if req.DisableThinking {
-		extraFields["enable_thinking"] = false
-	}
-	// 装载 Structured Outputs
-	if req.SchemaName != "" && req.Schema != nil {
-		schemaVal, err := toSchemaValue(req.Schema)
-		if err != nil {
-			return nil, fmt.Errorf("序列化 JSON Schema 失败: %w", err)
-		}
-		extraFields["response_format"] = map[string]any{
-			"type": einoopenai.ChatCompletionResponseFormatTypeJSONSchema,
-			"json_schema": map[string]any{
-				"name":   string(req.SchemaName),
-				"schema": schemaVal,
-				"strict": req.Strict,
-			},
-		}
-	}
-	if len(extraFields) > 0 {
-		opts = append(opts, einoopenai.WithExtraFields(extraFields))
-	}
-
-	return chatModel.Generate(ctx, req.Messages, opts...)
+	r.chains[cm] = runnable
+	return runnable, nil
 }
 
-// roleChatModel 为底层 ChatModel 绑定角色 RunInfo 与输出清洗，确保直连 ADK 时切面与能力不丢失
+// roleChatModel 为底层 ChatModel 绑定角色 RunInfo 与输出清洗，确保直连 ADK/Chain 时切面与能力不丢失
 type roleChatModel struct {
 	role  enum.LLMRole
 	inner model.ToolCallingChatModel
@@ -284,6 +400,40 @@ func (m *roleChatModel) withRoleRunInfo(ctx context.Context) context.Context {
 	})
 }
 
+func (m *roleChatModel) applyModelOptions(opts []model.Option) ([]model.Option, error) {
+	custom := model.GetImplSpecificOptions(&roleModelOptions{}, opts...)
+	if !custom.disableThinking && custom.structured == nil {
+		return opts, nil
+	}
+
+	// 单次 WithExtraFields 调用合并扩展字段，避免多处覆盖
+	extraFields := make(map[string]any, 2)
+	if custom.disableThinking {
+		extraFields["enable_thinking"] = false
+	}
+	if custom.structured != nil && custom.structured.name != "" && custom.structured.schema != nil {
+		schemaVal, err := toSchemaValue(custom.structured.schema)
+		if err != nil {
+			return nil, fmt.Errorf("序列化 JSON Schema 失败: %w", err)
+		}
+		extraFields["response_format"] = map[string]any{
+			"type": einoopenai.ChatCompletionResponseFormatTypeJSONSchema,
+			"json_schema": map[string]any{
+				"name":   string(custom.structured.name),
+				"schema": schemaVal,
+				"strict": custom.structured.strict,
+			},
+		}
+	}
+	if len(extraFields) == 0 {
+		return opts, nil
+	}
+
+	merged := make([]model.Option, len(opts), len(opts)+1)
+	copy(merged, opts)
+	return append(merged, einoopenai.WithExtraFields(extraFields)), nil
+}
+
 func (m *roleChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	if m == nil || m.inner == nil {
 		return nil, errors.New("ChatModel实例未初始化")
@@ -297,7 +447,15 @@ func (m *roleChatModel) Generate(ctx context.Context, input []*schema.Message, o
 		})
 	}
 
-	msg, err := m.inner.Generate(cbCtx, input, opts...)
+	finalOpts, err := m.applyModelOptions(opts)
+	if err != nil {
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
+		}
+		return nil, err
+	}
+
+	msg, err := m.inner.Generate(cbCtx, input, finalOpts...)
 	if err != nil {
 		if manualCB {
 			callbacks.OnError(cbCtx, err)
@@ -340,7 +498,15 @@ func (m *roleChatModel) Stream(ctx context.Context, input []*schema.Message, opt
 		})
 	}
 
-	sr, err := m.inner.Stream(cbCtx, input, opts...)
+	finalOpts, err := m.applyModelOptions(opts)
+	if err != nil {
+		if manualCB {
+			callbacks.OnError(cbCtx, err)
+		}
+		return nil, err
+	}
+
+	sr, err := m.inner.Stream(cbCtx, input, finalOpts...)
 	if err != nil {
 		if manualCB {
 			callbacks.OnError(cbCtx, err)
@@ -531,16 +697,16 @@ func filterContent(rawAnswer string) string {
 	return strings.TrimSpace(rawAnswer)
 }
 
-// ParseStructuredOutput 清洗可能残留的 Markdown 代码块围栏，并通过 Eino MessageParser 解析结构化输出
-func ParseStructuredOutput[T any](ctx context.Context, parser schema.MessageParser[T], msg *schema.Message) (T, error) {
-	var zero T
+func stripCodeFenceMessage(_ context.Context, msg *schema.Message) (*schema.Message, error) {
 	if msg == nil {
-		return zero, errors.New("LLM返回空消息")
+		return nil, errors.New("LLM返回空消息")
 	}
-
 	cleaned := *msg
-	cleaned.Content = stripCodeFence(msg.Content)
-	return parser.Parse(ctx, &cleaned)
+	cleaned.Content = stripCodeFence(filterContent(msg.Content))
+	if cleaned.Content == "" {
+		return nil, errors.New("LLM返回空内容")
+	}
+	return &cleaned, nil
 }
 
 func stripCodeFence(raw string) string {

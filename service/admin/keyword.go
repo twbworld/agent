@@ -42,7 +42,7 @@ type keywordService struct {
 	async          serviceCommon.AsyncService
 	prompts        llm.PromptManager
 	questionSchema *jsonschema.Schema
-	questionParser schema.MessageParser[common.GenerateQuestionResponse]
+	questionRunner *llm.StructuredRunner[common.GenerateQuestionResponse]
 }
 
 // NewKeywordService 创建 KeywordService 实例。
@@ -51,14 +51,21 @@ func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService, promp
 		AllowAdditionalProperties: false,
 		DoNotReference:            true,
 	}
+	questionParser := schema.NewMessageJSONParser[common.GenerateQuestionResponse](&schema.MessageJSONParseConfig{
+		ParseFrom: schema.MessageParseFromContent,
+	})
 	return &keywordService{
 		taskManager:    tm,
 		async:          async,
 		prompts:        prompts,
 		questionSchema: r.Reflect(&common.GenerateQuestionResponse{}),
-		questionParser: schema.NewMessageJSONParser[common.GenerateQuestionResponse](&schema.MessageJSONParseConfig{
-			ParseFrom: schema.MessageParseFromContent,
-		}),
+		questionRunner: llm.NewStructuredRunner(
+			enum.LLMRoleSummary,
+			questionParser,
+			llm.WithStructuredRetries[common.GenerateQuestionResponse](1),
+			llm.WithStructuredLogger[common.GenerateQuestionResponse](global.Log),
+			llm.WithPostProcess(cleanGeneratedQuestions),
+		),
 	}
 }
 
@@ -234,33 +241,33 @@ func (s *keywordService) GenerateQuestions(ctx context.Context, req *common.Gene
 		return nil, fmt.Errorf("格式化问题生成提示词失败: %w", err)
 	}
 
-	// 使用结构化输出调用小模型
-	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-		Role:            enum.LLMRoleSummary,
-		Messages:        messages,
-		SchemaName:      enum.SchemaNameGenerateQuestion,
-		Schema:          s.questionSchema,
-		Strict:          true,
-		DisableThinking: true,
-	})
+	// 通过 Eino Chain 执行结构化输出（含代码块清洗、MessageParser、结果过滤与容灾重试）
+	resp, err := s.questionRunner.Run(
+		ctx,
+		global.LLMService,
+		messages,
+		llm.WithDisableThinking(),
+		llm.WithStructuredOutput(enum.SchemaNameGenerateQuestion, s.questionSchema, true),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("调用LLM生成问题失败: %w", err)
 	}
 
-	resp, err := llm.ParseStructuredOutput(ctx, s.questionParser, respMsg)
-	if err != nil {
-		return nil, fmt.Errorf("解析问题JSON失败: %w, 原始返回: %s", err, respMsg.Content)
-	}
+	return &resp, nil
+}
 
+func cleanGeneratedQuestions(_ context.Context, resp common.GenerateQuestionResponse) (common.GenerateQuestionResponse, error) {
 	// 保底过滤，剔除空字符串
-	cleanedQuestions := make([]string, 0, len(resp.Questions))
+	cleaned := make([]string, 0, len(resp.Questions))
 	for _, q := range resp.Questions {
 		if trimmed := strings.TrimSpace(q); trimmed != "" {
-			cleanedQuestions = append(cleanedQuestions, trimmed)
+			cleaned = append(cleaned, trimmed)
 		}
 	}
-
-	return &common.GenerateQuestionResponse{Questions: cleanedQuestions}, nil
+	if len(cleaned) == 0 {
+		return common.GenerateQuestionResponse{}, errors.New("生成的问题列表为空")
+	}
+	return common.GenerateQuestionResponse{Questions: cleaned}, nil
 }
 
 func (s *keywordService) ForceSync(ctx context.Context) error {

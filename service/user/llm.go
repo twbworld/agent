@@ -31,17 +31,30 @@ type llmService struct {
 	alert        serviceCommon.AlertService
 	prompts      llm.PromptManager
 	tools        ToolManager
-	triageParser schema.MessageParser[common.TriageResult]
+	triageRunner *llm.StructuredRunner[common.TriageResult]
 }
 
 func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, tools ToolManager) LLMService {
+	triageParser := schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
+		ParseFrom: schema.MessageParseFromContent,
+	})
 	return &llmService{
 		alert:   alert,
 		prompts: prompts,
 		tools:   tools,
-		triageParser: schema.NewMessageJSONParser[common.TriageResult](&schema.MessageJSONParseConfig{
-			ParseFrom: schema.MessageParseFromContent,
-		}),
+		triageRunner: llm.NewStructuredRunner(
+			enum.LLMRoleTriage,
+			triageParser,
+			llm.WithStructuredRetries[common.TriageResult](1),
+			llm.WithStructuredLogger[common.TriageResult](global.Log),
+			// 拦截空 JSON 对象等缺少必填字段的异常输出，触发重试或 Failover
+			llm.WithPostProcess(func(_ context.Context, res common.TriageResult) (common.TriageResult, error) {
+				if res.Intent == "" || res.Emotion == "" || res.Urgency == "" {
+					return res, errors.New("分诊结果缺少必填字段")
+				}
+				return res, nil
+			}),
+		),
 	}
 }
 
@@ -64,25 +77,19 @@ func (s *llmService) Triage(ctx context.Context, content string, history []*sche
 		return nil, fmt.Errorf("格式化分诊台提示词失败: %w", err)
 	}
 
-	// 调用小模型,使用结构化输出
-	respMsg, err := global.LLMService.Chat(ctx, &llm.ChatRequest{
-		Role:            enum.LLMRoleTriage,
-		Messages:        messages,
-		SchemaName:      enum.SchemaNameTriage,
-		Schema:          buildTriageSchema(len(retrievedQuestions)),
-		Strict:          true,
-		DisableThinking: true,
-	})
+	// 通过 Eino Chain 执行结构化输出（含代码块清洗、MessageParser 与容灾重试）
+	triageResult, err := s.triageRunner.Run(
+		ctx,
+		global.LLMService,
+		messages,
+		llm.WithDisableThinking(),
+		llm.WithStructuredOutput(enum.SchemaNameTriage, buildTriageSchema(len(retrievedQuestions)), true),
+	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("分诊台LLM调用失败: %w", err)
-	}
-
-	triageResult, err := llm.ParseStructuredOutput(ctx, s.triageParser, respMsg)
-	if err != nil {
-		return nil, fmt.Errorf("解析分诊台返回的JSON失败: %w, 原始返回: %s", err, respMsg.Content)
 	}
 
 	return &triageResult, nil

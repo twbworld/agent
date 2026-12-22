@@ -1,18 +1,21 @@
 package router
 
 import (
+	"encoding/json/v2"
 	"net/http"
 	"strings"
 
 	"github.com/twbworld/agent/controller"
 	"github.com/twbworld/agent/global"
+	"github.com/twbworld/agent/internal/llm"
 	"github.com/twbworld/agent/middleware"
 	"github.com/twbworld/agent/model/common"
+	"github.com/twbworld/agent/model/enum"
 
 	"github.com/gin-gonic/gin"
 )
 
-func Start(ginServer *gin.Engine) {
+func Start(ginServer *gin.Engine, obsProviders ...llm.ObservabilityProvider) {
 	// 限制form内存(默认32MiB)
 	ginServer.MaxMultipartMemory = 32 << 20
 
@@ -82,6 +85,31 @@ func Start(ginServer *gin.Engine) {
 			adminRoutes.POST("/upload/image", middleware.ValidatorKeyword, controller.Admin.UploadApi.UploadImage)
 			// Chatwoot客服对话仪表板的聚合查询接口：查询用户、商品、订单等信息
 			adminRoutes.POST("/dashboard/details", middleware.ValidatorDashboard, controller.Admin.DashboardApi.GetDashboardDetails)
+
+			// Eino 可观测性指标快照查询（复用知识库管理后台 Token 鉴权）
+			if len(obsProviders) > 0 && obsProviders[0] != nil {
+				obs := obsProviders[0]
+				adminRoutes.GET("/observability/stats", middleware.ValidatorKeyword, func(ctx *gin.Context) {
+					payload, err := json.Marshal(struct {
+						Code enum.ResCode           `json:"code"`
+						Msg  enum.Msg               `json:"msg"`
+						Data llm.ObservabilityStats `json:"data"`
+					}{
+						Code: enum.SuccessCode,
+						Msg:  enum.DefaultSuccessMsg,
+						Data: obs.Stats(),
+					})
+					if err != nil {
+						global.Log.Errorf("序列化可观测性指标失败: %v", err)
+						ctx.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+							"code": enum.ErrorCode,
+							"msg":  enum.DefaultFailMsg,
+						})
+						return
+					}
+					ctx.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+				})
+			}
 		}
 	}
 

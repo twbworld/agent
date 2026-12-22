@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/components/prompt"
 	"github.com/cloudwego/eino/components/retriever"
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	ucb "github.com/cloudwego/eino/utils/callbacks"
 	"github.com/sirupsen/logrus"
 	internalembedding "github.com/twbworld/agent/internal/embedding"
@@ -31,32 +33,37 @@ type AlertSender interface {
 	SendAlert(ctx context.Context, key, message string, cooldown time.Duration)
 }
 
+// ObservabilityProvider 定义可观测性指标快照读取接口，便于路由层解耦注入
+type ObservabilityProvider interface {
+	Stats() ObservabilityStats
+}
+
 // ObservabilityStats 记录 Eino 组件累计可观测性指标快照
 type ObservabilityStats struct {
-	ModelCalls        int64
-	ModelErrors       int64
-	ModelDuration     time.Duration
-	PromptCalls       int64
-	PromptErrors      int64
-	PromptDuration    time.Duration
-	ToolCalls         int64
-	ToolErrors        int64
-	ToolSlowCalls     int64
-	ToolDuration      time.Duration
-	EmbeddingCalls    int64
-	EmbeddingErrors   int64
-	EmbeddingDuration time.Duration
-	EmbeddingTokens   int64
-	RetrieverCalls    int64
-	RetrieverErrors   int64
-	RetrieverDuration time.Duration
-	IndexerCalls      int64
-	IndexerErrors     int64
-	IndexerDuration   time.Duration
-	PromptTokens      int64
-	CachedTokens      int64
-	CompletionTokens  int64
-	TotalTokens       int64
+	ModelCalls        int64         `json:"model_calls"`
+	ModelErrors       int64         `json:"model_errors"`
+	ModelDuration     time.Duration `json:"model_duration,format:units"`
+	PromptCalls       int64         `json:"prompt_calls"`
+	PromptErrors      int64         `json:"prompt_errors"`
+	PromptDuration    time.Duration `json:"prompt_duration,format:units"`
+	ToolCalls         int64         `json:"tool_calls"`
+	ToolErrors        int64         `json:"tool_errors"`
+	ToolSlowCalls     int64         `json:"tool_slow_calls"`
+	ToolDuration      time.Duration `json:"tool_duration,format:units"`
+	EmbeddingCalls    int64         `json:"embedding_calls"`
+	EmbeddingErrors   int64         `json:"embedding_errors"`
+	EmbeddingDuration time.Duration `json:"embedding_duration,format:units"`
+	EmbeddingTokens   int64         `json:"embedding_tokens"`
+	RetrieverCalls    int64         `json:"retriever_calls"`
+	RetrieverErrors   int64         `json:"retriever_errors"`
+	RetrieverDuration time.Duration `json:"retriever_duration,format:units"`
+	IndexerCalls      int64         `json:"indexer_calls"`
+	IndexerErrors     int64         `json:"indexer_errors"`
+	IndexerDuration   time.Duration `json:"indexer_duration,format:units"`
+	PromptTokens      int64         `json:"prompt_tokens"`
+	CachedTokens      int64         `json:"cached_tokens"`
+	CompletionTokens  int64         `json:"completion_tokens"`
+	TotalTokens       int64         `json:"total_tokens"`
 }
 
 type (
@@ -71,6 +78,7 @@ type (
 type modelCallMeta struct {
 	startTime time.Time
 	model     string
+	delegated *atomic.Bool // 标记是否已委派给内层真实模型调用，防止 ADK/Compose 外层节点重复计数
 }
 
 type componentCallMeta struct {
@@ -164,6 +172,10 @@ func (o *Observability) buildHandler() callbacks.Handler {
 	return ucb.NewHandlerHelper().
 		ChatModel(&ucb.ModelCallbackHandler{
 			OnStart: func(ctx context.Context, info *callbacks.RunInfo, input *model.CallbackInput) context.Context {
+				// 若外层已开启计时，标记其委派给内层真实调用（含 Retry/Failover 各次尝试），避免重复统计
+				if parent, ok := ctx.Value(modelStartTimeKey{}).(modelCallMeta); ok && parent.delegated != nil {
+					parent.delegated.Store(true)
+				}
 				role, modelName := resolveModelMeta(info, "")
 				var msgCount, toolCount int
 				if input != nil {
@@ -179,60 +191,88 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return context.WithValue(ctx, modelStartTimeKey{}, modelCallMeta{
 					startTime: time.Now(),
 					model:     modelName,
+					delegated: &atomic.Bool{},
 				})
 			},
 			OnEnd: func(ctx context.Context, info *callbacks.RunInfo, output *model.CallbackOutput) context.Context {
 				meta, _ := ctx.Value(modelStartTimeKey{}).(modelCallMeta)
-				duration := durationFrom(meta.startTime)
-				o.modelCalls.Add(1)
-				o.modelDuration.Add(int64(duration))
-
-				role, modelName := resolveModelMeta(info, meta.model)
+				if meta.delegated != nil && meta.delegated.Load() {
+					return ctx
+				}
+				var modelName string
 				var toolCount int
 				if output != nil {
-					if output.Config != nil && output.Config.Model != "" {
+					if output.Config != nil {
 						modelName = output.Config.Model
 					}
 					if output.Message != nil {
 						toolCount = len(output.Message.ToolCalls)
 					}
 				}
-
-				if usage := extractTokenUsage(output); usage != nil {
-					o.promptTokens.Add(int64(usage.PromptTokens))
-					o.cachedTokens.Add(int64(usage.PromptTokenDetails.CachedTokens))
-					o.completionTokens.Add(int64(usage.CompletionTokens))
-					o.totalTokens.Add(int64(usage.TotalTokens))
-					if o.log != nil {
-						o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
-							role, modelName, duration, toolCount,
-							usage.PromptTokens, usage.PromptTokenDetails.CachedTokens, usage.CompletionTokens, usage.TotalTokens)
-					}
-				} else if o.log != nil {
-					o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
-						role, modelName, duration, toolCount)
-				}
+				o.recordModelEnd(meta, info, modelName, toolCount, extractTokenUsage(output))
 				return ctx
 			},
-			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+			OnEndWithStreamOutput: func(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[*model.CallbackOutput]) context.Context {
 				meta, _ := ctx.Value(modelStartTimeKey{}).(modelCallMeta)
-				duration := durationFrom(meta.startTime)
-				role, modelName := resolveModelMeta(info, meta.model)
-
-				// 主动取消（如新消息顶替旧任务）属于正常业务流转，不计入异常也不触发告警
-				if isCanceled(ctx, err) {
-					if o.log != nil {
-						o.log.Debugf("[Eino][ChatModel] 调用已取消 role=%s model=%s 耗时=%s", role, modelName, duration)
+				if meta.delegated != nil && meta.delegated.Load() {
+					if output != nil {
+						output.Close()
 					}
 					return ctx
 				}
-
-				o.modelErrors.Add(1)
-				o.modelDuration.Add(int64(duration))
-				if o.log != nil {
-					o.log.Errorf("[Eino][ChatModel] 调用异常 role=%s model=%s 耗时=%s err=%v", role, modelName, duration, err)
+				if output == nil {
+					o.recordModelEnd(meta, info, "", 0, nil)
+					return ctx
 				}
-				o.sendAlert(ctx, "llm_down", fmt.Sprintf("🚨 LLM服务异常 [role=%s, model=%s]: %v", role, modelName, err))
+				// 异步消费并关闭流副本，避免阻塞主链路或引发 goroutine/内存泄漏
+				go func() {
+					defer func() {
+						if p := recover(); p != nil && o.log != nil {
+							o.log.Errorf("[Eino][ChatModel] 流式回调统计 panic: %v", p)
+						}
+						output.Close()
+					}()
+
+					var (
+						modelName string
+						toolCount int
+						lastUsage *model.TokenUsage
+					)
+					for {
+						chunk, err := output.Recv()
+						if err != nil {
+							if errors.Is(err, io.EOF) {
+								o.recordModelEnd(meta, info, modelName, toolCount, lastUsage)
+								return
+							}
+							o.recordModelError(ctx, meta, info, err)
+							return
+						}
+						if chunk == nil {
+							continue
+						}
+						if chunk.Config != nil && chunk.Config.Model != "" {
+							modelName = chunk.Config.Model
+						}
+						if chunk.Message != nil && len(chunk.Message.ToolCalls) > 0 {
+							toolCount += len(chunk.Message.ToolCalls)
+						}
+						if u := extractTokenUsage(chunk); u != nil && (u.TotalTokens > 0 || u.PromptTokens > 0 || u.CompletionTokens > 0) {
+							lastUsage = u
+						}
+					}
+				}()
+				return ctx
+			},
+			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
+				meta, _ := ctx.Value(modelStartTimeKey{}).(modelCallMeta)
+				if err == nil || (meta.delegated != nil && meta.delegated.Load()) {
+					return ctx
+				}
+				o.recordModelError(ctx, meta, info, err)
 				return ctx
 			},
 		}).
@@ -263,6 +303,9 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return ctx
 			},
 			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
 				startTime, _ := ctx.Value(promptStartTimeKey{}).(time.Time)
 				duration := durationFrom(startTime)
 				name := resolvePromptName(info)
@@ -301,50 +344,51 @@ func (o *Observability) buildHandler() callbacks.Handler {
 			},
 			OnEnd: func(ctx context.Context, info *callbacks.RunInfo, output *tool.CallbackOutput) context.Context {
 				meta, _ := ctx.Value(toolMetaKey{}).(componentCallMeta)
-				duration := durationFrom(meta.startTime)
-				o.toolCalls.Add(1)
-				o.toolDuration.Add(int64(duration))
-
-				name, typ := resolveComponentMeta(info, meta.name, meta.typ)
 				respSize := 0
 				if output != nil {
 					respSize = len(output.Response)
 				}
-				if duration > defaultSlowToolThreshold {
-					o.toolSlowCalls.Add(1)
-					if o.log != nil {
-						o.log.Warnf("[Eino][Tool] 调用耗时过长(慢调用) name=%s type=%s 耗时=%s size=%d bytes", name, typ, duration, respSize)
-					}
-				} else if o.log != nil {
-					o.log.Debugf("[Eino][Tool] 调用完成 name=%s type=%s 耗时=%s size=%d bytes", name, typ, duration, respSize)
+				o.recordToolEnd(meta, info, respSize)
+				return ctx
+			},
+			OnEndWithStreamOutput: func(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[*tool.CallbackOutput]) context.Context {
+				meta, _ := ctx.Value(toolMetaKey{}).(componentCallMeta)
+				if output == nil {
+					o.recordToolEnd(meta, info, 0)
+					return ctx
 				}
+				go func() {
+					defer func() {
+						if p := recover(); p != nil && o.log != nil {
+							o.log.Errorf("[Eino][Tool] 流式回调统计 panic: %v", p)
+						}
+						output.Close()
+					}()
+
+					var respSize int
+					for {
+						chunk, err := output.Recv()
+						if err != nil {
+							if errors.Is(err, io.EOF) {
+								o.recordToolEnd(meta, info, respSize)
+								return
+							}
+							o.recordToolError(ctx, meta, info, err)
+							return
+						}
+						if chunk != nil {
+							respSize += len(chunk.Response)
+						}
+					}
+				}()
 				return ctx
 			},
 			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
 				meta, _ := ctx.Value(toolMetaKey{}).(componentCallMeta)
-				duration := durationFrom(meta.startTime)
-				name, typ := resolveComponentMeta(info, meta.name, meta.typ)
-
-				if isCanceled(ctx, err) {
-					if o.log != nil {
-						o.log.Debugf("[Eino][Tool] 调用已取消 name=%s type=%s 耗时=%s", name, typ, duration)
-					}
-					return ctx
-				}
-
-				o.toolErrors.Add(1)
-				o.toolDuration.Add(int64(duration))
-				// 区分上游业务错误（如商品下架/单号不存在）与真实通道故障，避免告警风暴
-				if strings.Contains(err.Error(), "[工具响应错误]") {
-					if o.log != nil {
-						o.log.Warnf("[Eino][Tool] 响应业务错误 name=%s type=%s 耗时=%s err=%v", name, typ, duration, err)
-					}
-					return ctx
-				}
-				if o.log != nil {
-					o.log.Errorf("[Eino][Tool] 调用异常 name=%s type=%s 耗时=%s err=%v", name, typ, duration, err)
-				}
-				o.sendAlert(ctx, "tool_down_"+typ, fmt.Sprintf("🚨 工具调用异常 [%s.%s]: %v", typ, name, err))
+				o.recordToolError(ctx, meta, info, err)
 				return ctx
 			},
 		}).
@@ -401,6 +445,9 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return ctx
 			},
 			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
 				meta, _ := ctx.Value(embeddingMetaKey{}).(modelCallMeta)
 				duration := durationFrom(meta.startTime)
 				name, modelName := resolveComponentMeta(info, "", meta.model)
@@ -458,6 +505,9 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return ctx
 			},
 			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
 				meta, _ := ctx.Value(retrieverMetaKey{}).(componentCallMeta)
 				duration := durationFrom(meta.startTime)
 				name, typ := resolveComponentMeta(info, meta.name, meta.typ)
@@ -514,6 +564,9 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return ctx
 			},
 			OnError: func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+				if err == nil {
+					return ctx
+				}
 				meta, _ := ctx.Value(indexerMetaKey{}).(componentCallMeta)
 				duration := durationFrom(meta.startTime)
 				name, typ := resolveComponentMeta(info, meta.name, meta.typ)
@@ -610,4 +663,90 @@ func durationFrom(start time.Time) time.Duration {
 
 func isCanceled(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled))
+}
+
+func (o *Observability) recordModelEnd(meta modelCallMeta, info *callbacks.RunInfo, modelName string, toolCount int, usage *model.TokenUsage) {
+	duration := durationFrom(meta.startTime)
+	o.modelCalls.Add(1)
+	o.modelDuration.Add(int64(duration))
+
+	role, resolvedModel := resolveModelMeta(info, cmp.Or(modelName, meta.model))
+	if usage != nil {
+		o.promptTokens.Add(int64(usage.PromptTokens))
+		o.cachedTokens.Add(int64(usage.PromptTokenDetails.CachedTokens))
+		o.completionTokens.Add(int64(usage.CompletionTokens))
+		o.totalTokens.Add(int64(usage.TotalTokens))
+		if o.log != nil {
+			o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
+				role, resolvedModel, duration, toolCount,
+				usage.PromptTokens, usage.PromptTokenDetails.CachedTokens, usage.CompletionTokens, usage.TotalTokens)
+		}
+		return
+	}
+	if o.log != nil {
+		o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
+			role, resolvedModel, duration, toolCount)
+	}
+}
+
+func (o *Observability) recordModelError(ctx context.Context, meta modelCallMeta, info *callbacks.RunInfo, err error) {
+	duration := durationFrom(meta.startTime)
+	role, modelName := resolveModelMeta(info, meta.model)
+
+	// 主动取消（如新消息顶替旧任务）属于正常业务流转，不计入异常也不触发告警
+	if isCanceled(ctx, err) {
+		if o.log != nil {
+			o.log.Debugf("[Eino][ChatModel] 调用已取消 role=%s model=%s 耗时=%s", role, modelName, duration)
+		}
+		return
+	}
+
+	o.modelErrors.Add(1)
+	o.modelDuration.Add(int64(duration))
+	if o.log != nil {
+		o.log.Errorf("[Eino][ChatModel] 调用异常 role=%s model=%s 耗时=%s err=%v", role, modelName, duration, err)
+	}
+	o.sendAlert(ctx, "llm_down", fmt.Sprintf("🚨 LLM服务异常 [role=%s, model=%s]: %v", role, modelName, err))
+}
+
+func (o *Observability) recordToolEnd(meta componentCallMeta, info *callbacks.RunInfo, respSize int) {
+	duration := durationFrom(meta.startTime)
+	o.toolCalls.Add(1)
+	o.toolDuration.Add(int64(duration))
+
+	name, typ := resolveComponentMeta(info, meta.name, meta.typ)
+	if duration > defaultSlowToolThreshold {
+		o.toolSlowCalls.Add(1)
+		if o.log != nil {
+			o.log.Warnf("[Eino][Tool] 调用耗时过长(慢调用) name=%s type=%s 耗时=%s size=%d bytes", name, typ, duration, respSize)
+		}
+	} else if o.log != nil {
+		o.log.Debugf("[Eino][Tool] 调用完成 name=%s type=%s 耗时=%s size=%d bytes", name, typ, duration, respSize)
+	}
+}
+
+func (o *Observability) recordToolError(ctx context.Context, meta componentCallMeta, info *callbacks.RunInfo, err error) {
+	duration := durationFrom(meta.startTime)
+	name, typ := resolveComponentMeta(info, meta.name, meta.typ)
+
+	if isCanceled(ctx, err) {
+		if o.log != nil {
+			o.log.Debugf("[Eino][Tool] 调用已取消 name=%s type=%s 耗时=%s", name, typ, duration)
+		}
+		return
+	}
+
+	o.toolErrors.Add(1)
+	o.toolDuration.Add(int64(duration))
+	// 区分上游业务错误（如商品下架/单号不存在）与真实通道故障，避免告警风暴
+	if strings.Contains(err.Error(), "[工具响应错误]") {
+		if o.log != nil {
+			o.log.Warnf("[Eino][Tool] 响应业务错误 name=%s type=%s 耗时=%s err=%v", name, typ, duration, err)
+		}
+		return
+	}
+	if o.log != nil {
+		o.log.Errorf("[Eino][Tool] 调用异常 name=%s type=%s 耗时=%s err=%v", name, typ, duration, err)
+	}
+	o.sendAlert(ctx, "tool_down_"+typ, fmt.Sprintf("🚨 工具调用异常 [%s.%s]: %v", typ, name, err))
 }

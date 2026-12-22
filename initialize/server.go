@@ -27,8 +27,9 @@ var server *http.Server
 // Start 负责初始化并启动所有服务
 func Start(initCtx context.Context, initializer *Initializer, taskManager *task.Manager, startTime time.Time) {
 	service.Common = common.NewServiceGroup()
+	obs := llm.NewObservability(global.Log, service.Common.AlertService)
 	// 注册 Eino 全局可观测性切面（非并发安全，必须在定时器和数据加载等组件调度前单次注入）
-	callbacks.AppendGlobalHandlers(llm.NewObservabilityHandler(global.Log, service.Common.AlertService))
+	callbacks.AppendGlobalHandlers(obs.Handler())
 
 	// 启动 定时器和数据加载 等系统级服务
 	if err := initializer.timerStart(taskManager); err != nil {
@@ -41,7 +42,7 @@ func Start(initCtx context.Context, initializer *Initializer, taskManager *task.
 
 	initializer.InitGinLog()
 
-	initGinServer()
+	initGinServer(obs)
 
 	go startServer()
 
@@ -50,7 +51,7 @@ func Start(initCtx context.Context, initializer *Initializer, taskManager *task.
 	waitForShutdown()
 }
 
-func initGinServer() {
+func initGinServer(obs llm.ObservabilityProvider) {
 	mode := gin.ReleaseMode
 	if global.Config().Debug {
 		mode = gin.DebugMode
@@ -64,7 +65,7 @@ func initGinServer() {
 	}
 	ginServer.Use(gin.Recovery())
 
-	router.Start(ginServer)
+	router.Start(ginServer, obs)
 
 	ginServer.ForwardedByClientIP = true
 

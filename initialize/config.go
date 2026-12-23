@@ -405,6 +405,9 @@ func handleConfig(c *config.Config) {
 	if c.Ai.VectorSearchMinSimilarity == 0 {
 		c.Ai.VectorSearchMinSimilarity = 0.6
 	}
+	if c.Ai.VectorRewriteMinSimilarity == 0 {
+		c.Ai.VectorRewriteMinSimilarity = 0.45
+	}
 	c.Ai.VectorMultiQueryEnabled = cmp.Or(c.Ai.VectorMultiQueryEnabled, new(true))
 	c.Ai.VectorMultiQueryMaxQueries = cmp.Or(c.Ai.VectorMultiQueryMaxQueries, new(3))
 	c.Ai.VectorRewriteTimeout = cmp.Or(c.Ai.VectorRewriteTimeout, new(int64(3)))

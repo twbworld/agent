@@ -110,6 +110,8 @@ ai:
   vector_similarity_threshold: 0.85
   # 向量搜索结果的最低相似度阈值(0-1), 高于此阈值才作为LLM的参考
   vector_search_min_similarity: 0.6
+  # 触发多查询改写的一阶段相似度下限(0-1, 默认0.45)，低于此值视为无关或工具查询直接跳过扩写
+  vector_rewrite_min_similarity: 0.45
   # 是否启用多查询改写以增强语义检索召回率(默认true，依赖轻量LLM角色)
   vector_multi_query_enabled: true
   # 多查询改写最大子查询数(含原始query，默认3)

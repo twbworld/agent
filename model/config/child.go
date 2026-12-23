@@ -114,6 +114,8 @@ type Ai struct {
 	VectorSimilarityThreshold float32 `mapstructure:"vector_similarity_threshold" json:"vector_similarity_threshold" yaml:"vector_similarity_threshold"`
 	// 向量搜索结果的最低相似度阈值(0-1), 高于此阈值才作为LLM的参考
 	VectorSearchMinSimilarity float32 `mapstructure:"vector_search_min_similarity" json:"vector_search_min_similarity" yaml:"vector_search_min_similarity"`
+	// 触发多查询改写的一阶段相似度下限(0-1, 默认0.45)，低于此值视为无关或工具查询直接跳过扩写
+	VectorRewriteMinSimilarity float32 `mapstructure:"vector_rewrite_min_similarity" json:"vector_rewrite_min_similarity" yaml:"vector_rewrite_min_similarity"`
 	// 是否启用多查询改写以增强语义检索召回率(默认true，依赖轻量LLM角色)
 	VectorMultiQueryEnabled *bool `mapstructure:"vector_multi_query_enabled" json:"vector_multi_query_enabled" yaml:"vector_multi_query_enabled"`
 	// 多查询改写最大子查询数(含原始query，默认3)

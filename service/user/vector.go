@@ -10,11 +10,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	einoretriever "github.com/cloudwego/eino/components/retriever"
-	"github.com/cloudwego/eino/flow/retriever/multiquery"
 	"github.com/cloudwego/eino/schema"
 	"github.com/twbworld/agent/dao"
 	"github.com/twbworld/agent/global"
@@ -23,11 +21,14 @@ import (
 	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/enum"
 	"github.com/twbworld/agent/service/common"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
 	defaultVectorTopK              = 5
 	defaultVectorMinSimilarity     = 0.6
+	defaultVectorRewriteMinSim     = 0.45
+	defaultVectorDirectThreshold   = 0.85
 	defaultVectorMaxQueries        = 3
 	defaultVectorRewriteTimeoutSec = 3
 	rrfK                           = 60.0
@@ -41,6 +42,17 @@ type queryRewriteResult struct {
 	Queries []string `json:"queries"`
 }
 
+type vectorSearchConfig struct {
+	topK              int64
+	minSimilarity     float32
+	directThreshold   float32
+	rewriteMinSim     float32
+	embTimeoutSec     int64
+	multiQueryEnabled bool
+	maxQueries        int
+	rewriteTimeoutSec int64
+}
+
 type VectorService interface {
 	// 在向量数据库中搜索与查询最相似的文档。
 	Search(ctx context.Context, query string) ([]dao.SearchResult, error)
@@ -49,10 +61,6 @@ type VectorService interface {
 type vectorService struct {
 	llmProvider   func() llm.Service
 	rewriteRunner *llm.StructuredRunner[queryRewriteResult]
-
-	mqMu         sync.RWMutex
-	mqMaxQueries int
-	mqRetriever  einoretriever.Retriever
 }
 
 func NewVectorService(_ common.AlertService) VectorService {
@@ -79,84 +87,160 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		return nil, nil
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
-		return nil, nil
+		return nil, ctx.Err()
 	}
 
-	topK, minSimilarity, embTimeoutSec, multiQueryEnabled, maxQueries, rewriteTimeoutSec := readVectorSearchConfig(global.Config())
-
-	// 仅当开关开启、配额 > 1 且轻量 LLM 可用时启用 MultiQuery
+	cfg := readVectorSearchConfig(global.Config())
 	llmSvc := s.llmProvider()
-	useMultiQuery := multiQueryEnabled && maxQueries > 1 && rewriteTimeoutSec > 0 && s.canRewrite(llmSvc)
-	if !useMultiQuery {
-		return s.searchSingle(ctx, trimmedQuery, topK, minSimilarity, embTimeoutSec)
-	}
+	useMultiQuery := cfg.multiQueryEnabled &&
+		cfg.maxQueries > 1 &&
+		cfg.rewriteTimeoutSec > 0 &&
+		cfg.rewriteMinSim < cfg.directThreshold &&
+		s.canRewrite(llmSvc)
 
-	// 总预算 = 改写预算 + 向量检索预算，确保改写超时降级后仍为原始 query 留足向量化与 Qdrant 耗时
-	searchCtx := ctx
-	if embTimeoutSec > 0 {
-		var cancel context.CancelFunc
-		searchCtx, cancel = context.WithTimeout(ctx, time.Duration(embTimeoutSec+rewriteTimeoutSec)*time.Second)
-		defer cancel()
-	}
-
-	mqRetriever, err := s.getMultiQueryRetriever(maxQueries)
-	if err != nil {
-		if global.Log != nil {
-			global.Log.Warnf("构建 MultiQuery 检索器失败，降级单句检索: %v", err)
+	// 严格控制两阶段总超时预算：向量检索预算 +（可触发改写时的）改写预算
+	totalCtx := ctx
+	if cfg.embTimeoutSec > 0 {
+		totalBudgetSec := cfg.embTimeoutSec
+		if useMultiQuery {
+			totalBudgetSec += cfg.rewriteTimeoutSec
 		}
-		return s.searchSingle(ctx, trimmedQuery, topK, minSimilarity, embTimeoutSec)
+		var cancelTotal context.CancelFunc
+		totalCtx, cancelTotal = context.WithTimeout(ctx, time.Duration(totalBudgetSec)*time.Second)
+		defer cancelTotal()
 	}
 
-	docs, err := mqRetriever.Retrieve(searchCtx, trimmedQuery)
+	// 一阶段：启用多查询时采用更宽松的探测下限，捕获处于临界区间、可被改写救回的候选
+	probeThreshold := cfg.minSimilarity
+	if useMultiQuery {
+		probeThreshold = min(cfg.minSimilarity, cfg.rewriteMinSim)
+	}
+
+	stage1Ctx := totalCtx
+	var cancelStage1 context.CancelFunc
+	if cfg.embTimeoutSec > 0 {
+		stage1Ctx, cancelStage1 = context.WithTimeout(totalCtx, time.Duration(cfg.embTimeoutSec)*time.Second)
+	}
+	stage1Docs, err := s.retrieveDocs(stage1Ctx, trimmedQuery, cfg.topK, probeThreshold)
+	if cancelStage1 != nil {
+		cancelStage1()
+	}
 	if err != nil {
-		if errors.Is(err, embedding.ErrEmbeddingDown) {
-			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
-		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, cmp.Or(ctx.Err(), err)
 		}
-		// 个别子查询非中断类异常时，若预算尚余则回退单句检索兜底
-		if searchCtx.Err() == nil {
-			if global.Log != nil {
-				global.Log.Warnf("MultiQuery 检索异常，回退原始 query 检索: %v", err)
-			}
-			return s.searchSingle(searchCtx, trimmedQuery, topK, minSimilarity, embTimeoutSec)
+		if errors.Is(err, embedding.ErrEmbeddingDown) {
+			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
 		}
 		return nil, err
 	}
 
-	results, err := dao.App.VectorDB.ParseDocuments(docs)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
+	// 分流判断：
+	// 1. 未启用改写 / 无命中 / 极低分(< rewriteMinSim)：跳过 LLM 扩写，按参考阈值过滤后直接返回
+	// 2. 高分命中(>= directThreshold)：跳过 LLM 扩写直接返回一阶段结果
+	// 3. 中间模糊区间[rewriteMinSim, directThreshold)：进入二阶段改写与增量检索
+	top1Sim := maxDocScore(stage1Docs)
+	if !useMultiQuery || len(stage1Docs) == 0 || top1Sim < cfg.rewriteMinSim {
+		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
 	}
-	return results, nil
+	if top1Sim >= cfg.directThreshold {
+		return parseFilteredDocs(stage1Docs, min(cfg.minSimilarity, cfg.directThreshold))
+	}
+
+	if global.Log != nil {
+		global.Log.Debugf("向量检索一阶段 top1=%.4f 落入模糊区间 [%.2f, %.2f)，触发多查询改写", top1Sim, cfg.rewriteMinSim, cfg.directThreshold)
+	}
+
+	// 二阶段 1) 轻量 LLM 改写（独立超时，失败或超时平滑降级为一阶段结果）
+	rwQueries, err := s.rewriteQueries(totalCtx, ctx, llmSvc, trimmedQuery, cfg.maxQueries-1, cfg.rewriteTimeoutSec)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, cmp.Or(ctx.Err(), err)
+		}
+		if global.Log != nil {
+			global.Log.Warnf("多查询改写异常，降级返回一阶段检索结果: %v", err)
+		}
+		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
+	}
+	if len(rwQueries) == 0 {
+		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
+	}
+
+	// 二阶段 2) 仅对新增改写问法并发向量检索，避免重复向量化与检索原始 query
+	stage2Ctx := totalCtx
+	var cancelStage2 context.CancelFunc
+	if cfg.embTimeoutSec > 0 {
+		stage2Ctx, cancelStage2 = context.WithTimeout(totalCtx, time.Duration(cfg.embTimeoutSec)*time.Second)
+	}
+
+	stage2Results := make([][]*schema.Document, len(rwQueries))
+	eg, egCtx := errgroup.WithContext(stage2Ctx)
+	for i, q := range rwQueries {
+		eg.Go(func() error {
+			docs, retErr := s.retrieveDocs(egCtx, q, cfg.topK, cfg.minSimilarity)
+			if retErr != nil {
+				if errors.Is(retErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					return cmp.Or(ctx.Err(), retErr)
+				}
+				// 单路改写检索超时或异常不阻断其他路与一阶段结果降级
+				if global.Log != nil {
+					global.Log.Warnf("二阶段改写查询 %q 检索失败，忽略该路结果: %v", q, retErr)
+				}
+				return nil
+			}
+			stage2Results[i] = docs
+			return nil
+		})
+	}
+	waitErr := eg.Wait()
+	if cancelStage2 != nil {
+		cancelStage2()
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
+	}
+
+	docLists := make([][]*schema.Document, 0, 1+len(stage2Results))
+	docLists = append(docLists, stage1Docs)
+	hasStage2Docs := false
+	for _, docs := range stage2Results {
+		if len(docs) > 0 {
+			docLists = append(docLists, docs)
+			hasStage2Docs = true
+		}
+	}
+	if !hasStage2Docs {
+		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
+	}
+
+	// 单次融合一阶段与二阶段结果，保持原始余弦分数语义并按参考阈值过滤
+	fusedDocs := fuseMultiQueryDocs(docLists, cfg.topK, cfg.minSimilarity)
+	return parseFilteredDocs(fusedDocs, cfg.minSimilarity)
 }
 
-func (s *vectorService) searchSingle(ctx context.Context, query string, topK int64, minSimilarity float32, timeoutSec int64) ([]dao.SearchResult, error) {
-	searchCtx := ctx
-	if timeoutSec > 0 {
-		var cancel context.CancelFunc
-		searchCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-		defer cancel()
-	}
-
-	results, err := dao.App.VectorDB.Search(searchCtx, query, topK, minSimilarity)
+func (s *vectorService) retrieveDocs(ctx context.Context, query string, topK int64, scoreThreshold float32) ([]*schema.Document, error) {
+	ret, err := dao.App.VectorDB.Retriever(ctx, topK, scoreThreshold)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, cmp.Or(ctx.Err(), err)
-		}
-		if errors.Is(err, embedding.ErrEmbeddingDown) {
-			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
-		}
-		return nil, err
+		return nil, fmt.Errorf("初始化向量检索器失败: %w", err)
 	}
-	return results, nil
+	if topK <= 0 {
+		topK = 1
+	}
+	if scoreThreshold <= 0 {
+		scoreThreshold = 0.1
+	}
+	return ret.Retrieve(
+		ctx,
+		query,
+		einoretriever.WithTopK(int(topK)),
+		einoretriever.WithScoreThreshold(float64(scoreThreshold)),
+	)
 }
 
 func (s *vectorService) canRewrite(llmSvc llm.Service) bool {
@@ -167,52 +251,16 @@ func (s *vectorService) canRewrite(llmSvc llm.Service) bool {
 	return err == nil
 }
 
-func (s *vectorService) getMultiQueryRetriever(maxQueries int) (einoretriever.Retriever, error) {
-	s.mqMu.RLock()
-	if s.mqRetriever != nil && s.mqMaxQueries == maxQueries {
-		ret := s.mqRetriever
-		s.mqMu.RUnlock()
-		return ret, nil
-	}
-	s.mqMu.RUnlock()
-
-	s.mqMu.Lock()
-	defer s.mqMu.Unlock()
-	if s.mqRetriever != nil && s.mqMaxQueries == maxQueries {
-		return s.mqRetriever, nil
-	}
-
-	ret, err := multiquery.NewRetriever(context.Background(), &multiquery.Config{
-		RewriteHandler: s.rewriteQueries,
-		MaxQueriesNum:  maxQueries,
-		OrigRetriever:  &dynamicVectorRetriever{},
-		FusionFunc:     fuseMultiQueryDocs,
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.mqRetriever = ret
-	s.mqMaxQueries = maxQueries
-	return ret, nil
-}
-
-// rewriteQueries 使用轻量 LLM 改写查询；任何超时或异常均平滑降级为仅原始 query
-func (s *vectorService) rewriteQueries(ctx context.Context, query string) ([]string, error) {
-	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
+// rewriteQueries 使用轻量 LLM 改写查询；仅返回去重后的新增改写问法，任何超时或异常均平滑降级
+func (s *vectorService) rewriteQueries(totalCtx, parentCtx context.Context, llmSvc llm.Service, trimmed string, maxRewrite int, timeoutSec int64) ([]string, error) {
+	if trimmed == "" || llmSvc == nil || maxRewrite <= 0 || timeoutSec <= 0 {
 		return nil, nil
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return nil, ctx.Err()
+	if errors.Is(parentCtx.Err(), context.Canceled) {
+		return nil, parentCtx.Err()
 	}
 
-	_, _, _, _, maxQueries, rewriteTimeoutSec := readVectorSearchConfig(global.Config())
-	llmSvc := s.llmProvider()
-	if llmSvc == nil || maxQueries <= 1 || rewriteTimeoutSec <= 0 {
-		return []string{trimmed}, nil
-	}
-
-	rewriteCtx, cancel := context.WithTimeout(ctx, time.Duration(rewriteTimeoutSec)*time.Second)
+	rewriteCtx, cancel := context.WithTimeout(totalCtx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
 	// 静态 System Prompt 在前以最大化 KV Cache 命中率，高频变化的原始问题置尾
@@ -229,23 +277,22 @@ func (s *vectorService) rewriteQueries(ctx context.Context, query string) ([]str
 		llm.WithStructuredOutput(enum.SchemaNameRewriteQueries, queryRewriteJSONSchema, true),
 	)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, ctx.Err()
+		if errors.Is(err, context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled) {
+			return nil, cmp.Or(parentCtx.Err(), err)
 		}
 		if global.Log != nil {
-			global.Log.Warnf("多查询改写失败或超时，降级使用原始 query 检索: %v", err)
+			global.Log.Warnf("多查询改写失败或超时，降级返回一阶段检索结果: %v", err)
 		}
-		return []string{trimmed}, nil
+		return nil, nil
 	}
 
-	// 始终保留原始 query 作为首路检索，其余改写结果去重截断
-	queries := make([]string, 0, maxQueries)
-	seen := make(map[string]struct{}, maxQueries)
-	queries = append(queries, trimmed)
+	// 一阶段已完成原始 query 检索，预置 seen 排除原句，仅保留新增改写问法
+	queries := make([]string, 0, maxRewrite)
+	seen := make(map[string]struct{}, maxRewrite+1)
 	seen[trimmed] = struct{}{}
 
 	for _, candidate := range res.Queries {
-		if len(queries) >= maxQueries {
+		if len(queries) >= maxRewrite {
 			break
 		}
 		q := strings.TrimSpace(candidate)
@@ -261,36 +308,12 @@ func (s *vectorService) rewriteQueries(ctx context.Context, query string) ([]str
 	return queries, nil
 }
 
-// dynamicVectorRetriever 适配 Eino retriever.Retriever，运行时动态读取最新配置与热重载后端实例
-type dynamicVectorRetriever struct{}
-
-func (r *dynamicVectorRetriever) GetType() string {
-	return "VectorDB"
-}
-
-func (r *dynamicVectorRetriever) IsCallbacksEnabled() bool {
-	// 回调由底层 qdrantRetriever 统一上报，避免重复统计
-	return true
-}
-
-func (r *dynamicVectorRetriever) Retrieve(ctx context.Context, query string, opts ...einoretriever.Option) ([]*schema.Document, error) {
-	topK, minSimilarity, _, _, _, _ := readVectorSearchConfig(global.Config())
-	ret, err := dao.App.VectorDB.Retriever(ctx, topK, minSimilarity)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return ret.Retrieve(ctx, query, opts...)
-}
-
-// fuseMultiQueryDocs 融合多路子查询召回结果：
+// fuseMultiQueryDocs 融合一阶段与二阶段多路召回结果：
 // 使用加权 RRF + 最大余弦相似度决定排序，但写回 doc.Score() 时严格保持原始余弦相似度 [0, 1] 语义，
 // 确保上游高相似度直出阈值与低阈值过滤逻辑不受量纲污染。
-func fuseMultiQueryDocs(_ context.Context, docLists [][]*schema.Document) ([]*schema.Document, error) {
+func fuseMultiQueryDocs(docLists [][]*schema.Document, topK int64, minSimilarity float32) []*schema.Document {
 	if len(docLists) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	type fusedEntry struct {
@@ -306,7 +329,7 @@ func fuseMultiQueryDocs(_ context.Context, docLists [][]*schema.Document) ([]*sc
 		if len(list) == 0 {
 			continue
 		}
-		// 单个子查询内同一 FAQ（按 source_id 归并）只取最高排名，防止多变体重复累加 RRF
+		// 单路内同一 FAQ（按 source_id 归并）只取最高排名，防止多变体重复累加 RRF
 		seenInList := make(map[string]struct{}, len(list))
 		for rank, d := range list {
 			if d == nil {
@@ -340,15 +363,23 @@ func fuseMultiQueryDocs(_ context.Context, docLists [][]*schema.Document) ([]*sc
 	}
 
 	if len(agg) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	maxPossibleRRF := float64(len(docLists)) / (rrfK + 1.0)
 	entries := make([]*fusedEntry, 0, len(agg))
 	for _, entry := range agg {
+		// 过滤全路均未达到最终参考阈值的探测文档，避免挤占 TopK 名额
+		if minSimilarity > 0 && float32(entry.maxScore) < minSimilarity {
+			continue
+		}
 		rrfNorm := entry.rrfScore / maxPossibleRRF
 		entry.rankScore = fusionCosineWeight*entry.maxScore + fusionRRFWeight*rrfNorm
 		entries = append(entries, entry)
+	}
+
+	if len(entries) == 0 {
+		return nil
 	}
 
 	slices.SortFunc(entries, func(a, b *fusedEntry) int {
@@ -361,7 +392,6 @@ func fuseMultiQueryDocs(_ context.Context, docLists [][]*schema.Document) ([]*sc
 		return cmp.Compare(a.key, b.key)
 	})
 
-	topK, _, _, _, _, _ := readVectorSearchConfig(global.Config())
 	if limit := int(topK); limit > 0 && len(entries) > limit {
 		entries = entries[:limit]
 	}
@@ -373,7 +403,43 @@ func fuseMultiQueryDocs(_ context.Context, docLists [][]*schema.Document) ([]*sc
 		docCopy.WithScore(entry.maxScore)
 		result = append(result, &docCopy)
 	}
-	return result, nil
+	return result
+}
+
+func parseFilteredDocs(docs []*schema.Document, minSimilarity float32) ([]dao.SearchResult, error) {
+	if len(docs) == 0 {
+		return nil, nil
+	}
+	if minSimilarity > 0 {
+		filtered := make([]*schema.Document, 0, len(docs))
+		for _, d := range docs {
+			if d != nil && float32(d.Score()) >= minSimilarity {
+				filtered = append(filtered, d)
+			}
+		}
+		docs = filtered
+	}
+	if len(docs) == 0 {
+		return nil, nil
+	}
+	results, err := dao.App.VectorDB.ParseDocuments(docs)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return results, nil
+}
+
+func maxDocScore(docs []*schema.Document) float32 {
+	var maxScore float32
+	for _, d := range docs {
+		if d != nil && float32(d.Score()) > maxScore {
+			maxScore = float32(d.Score())
+		}
+	}
+	return maxScore
 }
 
 func canonicalDocKey(doc *schema.Document) string {
@@ -386,33 +452,42 @@ func canonicalDocKey(doc *schema.Document) string {
 	return "content:" + doc.Content
 }
 
-func readVectorSearchConfig(cfg *config.Config) (topK int64, minSim float32, embTimeoutSec int64, multiEnabled bool, maxQueries int, rewriteTimeoutSec int64) {
-	topK = defaultVectorTopK
-	minSim = defaultVectorMinSimilarity
-	multiEnabled = true
-	maxQueries = defaultVectorMaxQueries
-	rewriteTimeoutSec = defaultVectorRewriteTimeoutSec
-
+func readVectorSearchConfig(cfg *config.Config) vectorSearchConfig {
+	res := vectorSearchConfig{
+		topK:              defaultVectorTopK,
+		minSimilarity:     defaultVectorMinSimilarity,
+		directThreshold:   defaultVectorDirectThreshold,
+		rewriteMinSim:     defaultVectorRewriteMinSim,
+		multiQueryEnabled: true,
+		maxQueries:        defaultVectorMaxQueries,
+		rewriteTimeoutSec: defaultVectorRewriteTimeoutSec,
+	}
 	if cfg == nil {
-		return
+		return res
 	}
 	if cfg.Ai.VectorSearchTopK > 0 {
-		topK = cfg.Ai.VectorSearchTopK
+		res.topK = cfg.Ai.VectorSearchTopK
 	}
 	if cfg.Ai.VectorSearchMinSimilarity > 0 {
-		minSim = cfg.Ai.VectorSearchMinSimilarity
+		res.minSimilarity = cfg.Ai.VectorSearchMinSimilarity
+	}
+	if cfg.Ai.VectorSimilarityThreshold > 0 {
+		res.directThreshold = cfg.Ai.VectorSimilarityThreshold
+	}
+	if cfg.Ai.VectorRewriteMinSimilarity > 0 {
+		res.rewriteMinSim = cfg.Ai.VectorRewriteMinSimilarity
 	}
 	if cfg.LLMEmbedding.Timeout > 0 {
-		embTimeoutSec = cfg.LLMEmbedding.Timeout
+		res.embTimeoutSec = cfg.LLMEmbedding.Timeout
 	}
 	if cfg.Ai.VectorMultiQueryEnabled != nil {
-		multiEnabled = *cfg.Ai.VectorMultiQueryEnabled
+		res.multiQueryEnabled = *cfg.Ai.VectorMultiQueryEnabled
 	}
 	if cfg.Ai.VectorMultiQueryMaxQueries != nil {
-		maxQueries = *cfg.Ai.VectorMultiQueryMaxQueries
+		res.maxQueries = *cfg.Ai.VectorMultiQueryMaxQueries
 	}
 	if cfg.Ai.VectorRewriteTimeout != nil {
-		rewriteTimeoutSec = *cfg.Ai.VectorRewriteTimeout
+		res.rewriteTimeoutSec = *cfg.Ai.VectorRewriteTimeout
 	}
-	return
+	return res
 }

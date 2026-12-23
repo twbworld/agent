@@ -1,0 +1,48 @@
+# 版本控制与 CI/CD
+.git
+.gitignore
+.gitattributes
+.github
+
+# IDE 与系统临时文件
+.idea
+.vscode
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Docker 相关文件（避免修改编排配置触发编译缓存失效）
+Dockerfile*
+.dockerignore
+docker-compose*.yml
+docker-compose*.yaml
+
+# 文档
+*.md
+docs/
+
+# 本地配置与敏感密钥（保留 config.example.yaml 供镜像兜底）
+config*.yaml
+config*.yml
+!config.example.yaml
+.env
+.env.*
+
+# 运行时数据、日志与本地数据库
+data/
+logs/
+tmp/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# 本地构建与测试产物
+bin/
+dist/
+server
+*.exe
+*.out
+*.test
+coverage.*

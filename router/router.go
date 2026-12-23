@@ -1,9 +1,11 @@
 package router
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/twbworld/agent/controller"
 	"github.com/twbworld/agent/global"
@@ -89,6 +91,10 @@ func Start(ginServer *gin.Engine, obsProviders ...llm.ObservabilityProvider) {
 			// Eino 可观测性指标快照查询（复用知识库管理后台 Token 鉴权）
 			if len(obsProviders) > 0 && obsProviders[0] != nil {
 				obs := obsProviders[0]
+				// encoding/json/v2 无默认 time.Duration 序列化规则且不支持 format tag，显式注入可读时长编码器
+				durationMarshaler := json.MarshalToFunc(func(enc *jsontext.Encoder, d time.Duration) error {
+					return enc.WriteToken(jsontext.String(d.String()))
+				})
 				adminRoutes.GET("/observability/stats", middleware.ValidatorKeyword, func(ctx *gin.Context) {
 					payload, err := json.Marshal(struct {
 						Code enum.ResCode           `json:"code"`
@@ -98,7 +104,7 @@ func Start(ginServer *gin.Engine, obsProviders ...llm.ObservabilityProvider) {
 						Code: enum.SuccessCode,
 						Msg:  enum.DefaultSuccessMsg,
 						Data: obs.Stats(),
-					})
+					}, json.WithMarshalers(durationMarshaler))
 					if err != nil {
 						global.Log.Errorf("序列化可观测性指标失败: %v", err)
 						ctx.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{

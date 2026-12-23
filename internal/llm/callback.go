@@ -42,24 +42,24 @@ type ObservabilityProvider interface {
 type ObservabilityStats struct {
 	ModelCalls        int64         `json:"model_calls"`
 	ModelErrors       int64         `json:"model_errors"`
-	ModelDuration     time.Duration `json:"model_duration,format:units"`
+	ModelDuration     time.Duration `json:"model_duration"`
 	PromptCalls       int64         `json:"prompt_calls"`
 	PromptErrors      int64         `json:"prompt_errors"`
-	PromptDuration    time.Duration `json:"prompt_duration,format:units"`
+	PromptDuration    time.Duration `json:"prompt_duration"`
 	ToolCalls         int64         `json:"tool_calls"`
 	ToolErrors        int64         `json:"tool_errors"`
 	ToolSlowCalls     int64         `json:"tool_slow_calls"`
-	ToolDuration      time.Duration `json:"tool_duration,format:units"`
+	ToolDuration      time.Duration `json:"tool_duration"`
 	EmbeddingCalls    int64         `json:"embedding_calls"`
 	EmbeddingErrors   int64         `json:"embedding_errors"`
-	EmbeddingDuration time.Duration `json:"embedding_duration,format:units"`
+	EmbeddingDuration time.Duration `json:"embedding_duration"`
 	EmbeddingTokens   int64         `json:"embedding_tokens"`
 	RetrieverCalls    int64         `json:"retriever_calls"`
 	RetrieverErrors   int64         `json:"retriever_errors"`
-	RetrieverDuration time.Duration `json:"retriever_duration,format:units"`
+	RetrieverDuration time.Duration `json:"retriever_duration"`
 	IndexerCalls      int64         `json:"indexer_calls"`
 	IndexerErrors     int64         `json:"indexer_errors"`
-	IndexerDuration   time.Duration `json:"indexer_duration,format:units"`
+	IndexerDuration   time.Duration `json:"indexer_duration"`
 	PromptTokens      int64         `json:"prompt_tokens"`
 	CachedTokens      int64         `json:"cached_tokens"`
 	CompletionTokens  int64         `json:"completion_tokens"`
@@ -435,11 +435,11 @@ func (o *Observability) buildHandler() callbacks.Handler {
 					tokens := cmp.Or(usage.TotalTokens, usage.PromptTokens)
 					o.embeddingTokens.Add(int64(tokens))
 					if o.log != nil {
-						o.log.Infof("[Eino][Embedding] 向量化完成 name=%s model=%s 耗时=%s vectors=%d dim=%d tokens(prompt=%d, total=%d)",
+						o.log.Debugf("[Eino][Embedding] 向量化完成 name=%s model=%s 耗时=%s vectors=%d dim=%d tokens(prompt=%d, total=%d)",
 							name, modelName, duration, vecCount, dim, usage.PromptTokens, tokens)
 					}
 				} else if o.log != nil {
-					o.log.Infof("[Eino][Embedding] 向量化完成 name=%s model=%s 耗时=%s vectors=%d dim=%d tokens=unknown",
+					o.log.Debugf("[Eino][Embedding] 向量化完成 name=%s model=%s 耗时=%s vectors=%d dim=%d tokens=unknown",
 						name, modelName, duration, vecCount, dim)
 				}
 				return ctx
@@ -677,14 +677,14 @@ func (o *Observability) recordModelEnd(meta modelCallMeta, info *callbacks.RunIn
 		o.completionTokens.Add(int64(usage.CompletionTokens))
 		o.totalTokens.Add(int64(usage.TotalTokens))
 		if o.log != nil {
-			o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
+			o.log.Debugf("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
 				role, resolvedModel, duration, toolCount,
 				usage.PromptTokens, usage.PromptTokenDetails.CachedTokens, usage.CompletionTokens, usage.TotalTokens)
 		}
 		return
 	}
 	if o.log != nil {
-		o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
+		o.log.Debugf("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
 			role, resolvedModel, duration, toolCount)
 	}
 }

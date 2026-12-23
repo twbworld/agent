@@ -80,9 +80,14 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 	)
 
 	// 入口状态写入节点：将只读入参沉淀到图状态，供后续并发/分支节点读取
-	if err := g.AddPassthroughNode(nodeInit,
-		compose.WithStatePreHandler(func(_ context.Context, in WorkflowInput, st *workflowState) (WorkflowInput, error) {
-			st.Input = in
+	if err := g.AddLambdaNode(nodeInit,
+		compose.InvokableLambda(func(ctx context.Context, in WorkflowInput) (WorkflowInput, error) {
+			if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
+				st.Input = in
+				return nil
+			}); err != nil {
+				return WorkflowInput{}, err
+			}
 			return in, nil
 		}),
 	); err != nil {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +22,7 @@ import (
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	serviceCommon "github.com/twbworld/agent/service/common"
+	"github.com/twbworld/agent/utils"
 )
 
 // ChatService 定义会话消息核心编排服务接口
@@ -585,8 +585,8 @@ func (s *chatService) checkAndSendCard(ctx context.Context, adapter channel.Adap
 func (s *chatService) storeTask(sessionID, messageID string, cancel context.CancelFunc) {
 	global.ActiveLLMTasks.Lock()
 	defer global.ActiveLLMTasks.Unlock()
-	id := s.toUint(sessionID)
-	mID := s.toUint(messageID)
+	id := utils.ParseUint(sessionID)
+	mID := utils.ParseUint(messageID)
 	if old, ok := global.ActiveLLMTasks.Data[id]; ok {
 		old.Cancel()
 	}
@@ -597,8 +597,8 @@ func (s *chatService) storeTask(sessionID, messageID string, cancel context.Canc
 func (s *chatService) cleanupTask(sessionID, messageID string) bool {
 	global.ActiveLLMTasks.Lock()
 	defer global.ActiveLLMTasks.Unlock()
-	id := s.toUint(sessionID)
-	mID := s.toUint(messageID)
+	id := utils.ParseUint(sessionID)
+	mID := utils.ParseUint(messageID)
 	if task, ok := global.ActiveLLMTasks.Data[id]; ok && task.MessageID == mID {
 		delete(global.ActiveLLMTasks.Data, id)
 		return true
@@ -610,14 +610,9 @@ func (s *chatService) cleanupTask(sessionID, messageID string) bool {
 func (s *chatService) cancelRunningTask(sessionID string) {
 	global.ActiveLLMTasks.Lock()
 	defer global.ActiveLLMTasks.Unlock()
-	id := s.toUint(sessionID)
+	id := utils.ParseUint(sessionID)
 	if task, ok := global.ActiveLLMTasks.Data[id]; ok {
 		task.Cancel()
 		delete(global.ActiveLLMTasks.Data, id)
 	}
-}
-
-func (s *chatService) toUint(str string) uint {
-	val, _ := strconv.ParseUint(str, 10, 64)
-	return uint(val)
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/twbworld/agent/internal/chatwoot"
 	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/model/enum"
+	"github.com/twbworld/agent/utils"
 )
 
 const MaxShortCodeLength = 255
@@ -250,11 +251,8 @@ func runSyncClassifyNode(ctx context.Context, in knowledgeSyncInput) (struct{}, 
 		isSemantic, exactRule := in.Manager.classifyResponse(resp)
 
 		if in.Mode == syncModeFull {
-			updatedAt, err := time.Parse(time.RFC3339Nano, resp.UpdatedAt)
-			if err != nil {
-				updatedAt, err = time.ParseInLocation(time.DateTime, resp.UpdatedAt, global.Tz)
-			}
-			if err != nil || updatedAt.IsZero() {
+			updatedAt, ok := utils.ParseTime(resp.UpdatedAt, global.Tz)
+			if !ok {
 				updatedAt = time.Now().In(global.Tz)
 			}
 			if updatedAt.After(latestSyncTime) {

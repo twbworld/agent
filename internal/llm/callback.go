@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	defaultAlertCooldown     = 5 * time.Minute
-	defaultSlowToolThreshold = 3 * time.Second
+	defaultAlertCooldown      = 5 * time.Minute
+	defaultSlowToolThreshold  = 3 * time.Second
+	defaultSlowGraphThreshold = 15 * time.Second
 )
 
 // AlertSender 定义异常告警发送接口，解耦底层组件与业务告警实现
@@ -73,6 +74,7 @@ type (
 	embeddingMetaKey   struct{}
 	retrieverMetaKey   struct{}
 	indexerMetaKey     struct{}
+	graphMetaKey       struct{}
 )
 
 type modelCallMeta struct {
@@ -85,6 +87,11 @@ type componentCallMeta struct {
 	startTime time.Time
 	name      string
 	typ       string
+}
+
+type graphCallMeta struct {
+	startTime time.Time
+	name      string
 }
 
 // Observability 统一封装 Eino 全局回调切面与原子指标统计
@@ -496,11 +503,21 @@ func (o *Observability) buildHandler() callbacks.Handler {
 
 				name, typ := resolveComponentMeta(info, meta.name, meta.typ)
 				docCount := 0
+				var scores []float64
 				if output != nil {
 					docCount = len(output.Docs)
+					if docCount > 0 {
+						scores = make([]float64, 0, docCount)
+						for _, doc := range output.Docs {
+							if doc != nil {
+								scores = append(scores, doc.Score())
+							}
+						}
+					}
 				}
 				if o.log != nil {
-					o.log.Debugf("[Eino][Retriever] 检索完成 name=%s type=%s 耗时=%s docs=%d", name, typ, duration, docCount)
+					o.log.Debugf("[Eino][Retriever] 检索完成 name=%s type=%s 耗时=%s docs=%d scores=%s",
+						name, typ, duration, docCount, formatScores(scores))
 				}
 				return ctx
 			},
@@ -559,7 +576,7 @@ func (o *Observability) buildHandler() callbacks.Handler {
 					idCount = len(output.IDs)
 				}
 				if o.log != nil {
-					o.log.Infof("[Eino][Indexer] 索引写入完成 name=%s type=%s 耗时=%s ids=%d", name, typ, duration, idCount)
+					o.log.Debugf("[Eino][Indexer] 索引写入完成 name=%s type=%s 耗时=%s ids=%d", name, typ, duration, idCount)
 				}
 				return ctx
 			},
@@ -589,7 +606,7 @@ func (o *Observability) buildHandler() callbacks.Handler {
 				return ctx
 			},
 		}).
-		Handler()
+		Graph(o.buildGraphHandler()).Handler()
 }
 
 func resolveComponentMeta(info *callbacks.RunInfo, fallbackName, fallbackType string) (name, typ string) {
@@ -677,14 +694,14 @@ func (o *Observability) recordModelEnd(meta modelCallMeta, info *callbacks.RunIn
 		o.completionTokens.Add(int64(usage.CompletionTokens))
 		o.totalTokens.Add(int64(usage.TotalTokens))
 		if o.log != nil {
-			o.log.Debugf("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
+			o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens(prompt=%d, cached=%d, completion=%d, total=%d)",
 				role, resolvedModel, duration, toolCount,
 				usage.PromptTokens, usage.PromptTokenDetails.CachedTokens, usage.CompletionTokens, usage.TotalTokens)
 		}
 		return
 	}
 	if o.log != nil {
-		o.log.Debugf("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
+		o.log.Infof("[Eino][ChatModel] 调用完成 role=%s model=%s 耗时=%s tools=%d tokens=unknown",
 			role, resolvedModel, duration, toolCount)
 	}
 }
@@ -749,4 +766,123 @@ func (o *Observability) recordToolError(ctx context.Context, meta componentCallM
 		o.log.Errorf("[Eino][Tool] 调用异常 name=%s type=%s 耗时=%s err=%v", name, typ, duration, err)
 	}
 	o.sendAlert(ctx, "tool_down_"+typ, fmt.Sprintf("🚨 工具调用异常 [%s.%s]: %v", typ, name, err))
+}
+
+func formatScores(scores []float64) string {
+	if len(scores) == 0 {
+		return "[]"
+	}
+	var b strings.Builder
+	b.Grow(len(scores)*8 + 2)
+	b.WriteByte('[')
+	for i, s := range scores {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%.4f", s)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func (o *Observability) buildGraphHandler() callbacks.Handler {
+	onStart := func(ctx context.Context, info *callbacks.RunInfo) context.Context {
+		name := resolveGraphName(info, "")
+		if o.log != nil {
+			o.log.Debugf("[Eino][Graph] 开始执行 name=%s", name)
+		}
+		return context.WithValue(ctx, graphMetaKey{}, graphCallMeta{
+			startTime: time.Now(),
+			name:      name,
+		})
+	}
+
+	return callbacks.NewHandlerBuilder().
+		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, _ callbacks.CallbackInput) context.Context {
+			return onStart(ctx, info)
+		}).
+		OnStartWithStreamInputFn(func(ctx context.Context, info *callbacks.RunInfo, input *schema.StreamReader[callbacks.CallbackInput]) context.Context {
+			if input != nil {
+				input.Close()
+			}
+			return onStart(ctx, info)
+		}).
+		OnEndFn(func(ctx context.Context, info *callbacks.RunInfo, _ callbacks.CallbackOutput) context.Context {
+			meta, _ := ctx.Value(graphMetaKey{}).(graphCallMeta)
+			o.recordGraphEnd(meta, info)
+			return ctx
+		}).
+		OnEndWithStreamOutputFn(func(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) context.Context {
+			meta, _ := ctx.Value(graphMetaKey{}).(graphCallMeta)
+			if output == nil {
+				o.recordGraphEnd(meta, info)
+				return ctx
+			}
+			// 异步消费流副本并关闭，避免阻塞主链路或泄漏流资源
+			go func() {
+				defer func() {
+					if p := recover(); p != nil && o.log != nil {
+						o.log.Errorf("[Eino][Graph] 流式回调统计 panic: %v", p)
+					}
+					output.Close()
+				}()
+
+				for {
+					if _, err := output.Recv(); err != nil {
+						if errors.Is(err, io.EOF) {
+							o.recordGraphEnd(meta, info)
+							return
+						}
+						o.recordGraphError(ctx, meta, info, err)
+						return
+					}
+				}
+			}()
+			return ctx
+		}).
+		OnErrorFn(func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+			if err == nil {
+				return ctx
+			}
+			meta, _ := ctx.Value(graphMetaKey{}).(graphCallMeta)
+			o.recordGraphError(ctx, meta, info, err)
+			return ctx
+		}).
+		Build()
+}
+
+func resolveGraphName(info *callbacks.RunInfo, fallback string) string {
+	if info != nil {
+		if name := cmp.Or(info.Name, fallback, string(info.Component)); name != "" {
+			return name
+		}
+	}
+	return cmp.Or(fallback, "unknown")
+}
+
+func (o *Observability) recordGraphEnd(meta graphCallMeta, info *callbacks.RunInfo) {
+	duration := durationFrom(meta.startTime)
+	name := resolveGraphName(info, meta.name)
+	if o.log == nil {
+		return
+	}
+	if duration > defaultSlowGraphThreshold {
+		o.log.Warnf("[Eino][Graph] 执行耗时过长(慢执行) name=%s 耗时=%s", name, duration)
+		return
+	}
+	o.log.Infof("[Eino][Graph] 执行完成 name=%s 耗时=%s", name, duration)
+}
+
+func (o *Observability) recordGraphError(ctx context.Context, meta graphCallMeta, info *callbacks.RunInfo, err error) {
+	duration := durationFrom(meta.startTime)
+	name := resolveGraphName(info, meta.name)
+	if isCanceled(ctx, err) {
+		if o.log != nil {
+			o.log.Debugf("[Eino][Graph] 执行已取消 name=%s 耗时=%s", name, duration)
+		}
+		return
+	}
+	if o.log != nil {
+		o.log.Errorf("[Eino][Graph] 执行异常 name=%s 耗时=%s err=%v", name, duration, err)
+	}
 }

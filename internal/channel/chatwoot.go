@@ -17,6 +17,7 @@ import (
 	"github.com/twbworld/agent/internal/redis"
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
+	"github.com/twbworld/agent/utils"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -81,11 +82,9 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 		if err := json.Unmarshal(bodyBytes, &req); err != nil || req.Conversation.ID == 0 {
 			return nil, errors.New("解析消息失败或会话ID为空")
 		}
-		var createdAt time.Time
+		createdAt, _ := utils.ParseTime(req.CreatedAt, global.Tz)
 		if req.CreatedAt != "" {
 			var err error
-			// 优先解析含纳秒/毫秒的 RFC3339 格式
-			createdAt, err = time.Parse(time.RFC3339Nano, req.CreatedAt)
 			if err != nil {
 				// 兜底解析无时区偏移行格式 "YYYY-MM-DD HH:MM:SS"
 				createdAt, err = time.ParseInLocation(time.DateTime, req.CreatedAt, global.Tz)

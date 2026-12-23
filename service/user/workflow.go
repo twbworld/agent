@@ -16,6 +16,7 @@ import (
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/config"
 	"github.com/twbworld/agent/model/enum"
+	"github.com/twbworld/agent/utils"
 )
 
 const (
@@ -439,7 +440,7 @@ func (s *chatService) runReActAgentNode(ctx context.Context, _ WorkflowOutput) (
 		ctx,
 		&common.ChatRequest{
 			Content:      input.Content,
-			Conversation: common.Conversation{ID: s.toUint(input.SessionID)},
+			Conversation: common.Conversation{ID: utils.ParseUint(input.SessionID)},
 		},
 		refDocs,
 		history,

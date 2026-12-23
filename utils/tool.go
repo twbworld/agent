@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,10 +14,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"uuid"
+
+	"github.com/google/uuid"
 )
 
 type timeNumber interface {
@@ -54,7 +57,33 @@ func HmacSHA256(key, data string) string {
 }
 
 func TimeFormat[T timeNumber](t T, loc *time.Location) string {
-	return time.Unix(int64(t), 0).In(loc).Format(time.DateTime)
+	return time.Unix(int64(t), 0).In(cmp.Or(loc, time.Local)).Format(time.DateTime)
+}
+
+// ParseTime 兼容解析 RFC3339Nano、DateTime 及秒级 Unix 时间戳字符串
+func ParseTime(raw string, loc *time.Location) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	tz := cmp.Or(loc, time.Local)
+
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.In(tz), true
+	}
+	if t, err := time.ParseInLocation(time.DateTime, raw, tz); err == nil {
+		return t, true
+	}
+	if ts, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return time.Unix(ts, 0).In(tz), true
+	}
+	return time.Time{}, false
+}
+
+// ParseUint 将十进制数字字符串转为 uint，解析失败返回 0
+func ParseUint(s string) uint {
+	val, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	return uint(val)
 }
 
 // 四舍五入保留小数位
@@ -157,14 +186,18 @@ func Intersect[T string | Number](slice1, slice2 []T) []T {
 	return slices.Collect(maps.Keys(intersectionSet))
 }
 
-// 生成文件路径和文件名
+// ReadyFile 生成文件路径和文件名
 func ReadyFile(staticDir string, loc *time.Location, fileExt ...string) (string, string) {
 	ext := ""
 	if len(fileExt) > 0 {
 		ext = fileExt[0]
 	}
 
-	return filepath.Join(staticDir, time.Now().In(loc).Format("2006/01/")) + "/", uuid.NewV7().String()[:10] + ext
+	id, err := uuid.NewV7()
+	if err != nil {
+		id = uuid.New()
+	}
+	return filepath.Join(staticDir, time.Now().In(cmp.Or(loc, time.Local)).Format("2006/01/")) + "/", id.String()[:10] + ext
 }
 
 // CopyFile 复制文件并自动创建目标路径目录
@@ -188,8 +221,6 @@ func CopyFile(src, dst string) error {
 	return err
 }
 
-// ParseDateFromLogFileName 从日志文件名中解析日期
-// 文件名格式如: gin.log.2025-10-28, run.log.2025-10-28
 func ParseDateFromLogFileName(filename string, loc *time.Location) (time.Time, bool) {
 	parts := strings.Split(filename, ".")
 	if len(parts) < 2 {
@@ -199,7 +230,7 @@ func ParseDateFromLogFileName(filename string, loc *time.Location) (time.Time, b
 	// 日期部分应在最后
 	dateStr := parts[len(parts)-1]
 	// 使用 "2006-01-02" 格式解析
-	t, err := time.ParseInLocation("2006-01-02", dateStr, loc)
+	t, err := time.ParseInLocation("2006-01-02", dateStr, cmp.Or(loc, time.Local))
 	if err != nil {
 		return time.Time{}, false
 	}

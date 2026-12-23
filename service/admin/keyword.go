@@ -93,15 +93,11 @@ func (s *keywordService) ListItems(ctx context.Context) ([]*common.KnowledgeItem
 		}
 
 		// 解析更新时间
-		updatedAt, err := time.Parse(time.RFC3339Nano, resp.UpdatedAt)
-		if err != nil {
-			updatedAt, err = time.ParseInLocation(time.DateTime, resp.UpdatedAt, global.Tz)
+		updatedAt, ok := utils.ParseTime(resp.UpdatedAt, global.Tz)
+		if !ok && global.Log != nil {
+			global.Log.Warnf("解析预设回复 #%d 的更新时间 '%s' 失败", resp.Id, resp.UpdatedAt)
 		}
-		if err != nil {
-			updatedAt = time.Time{}
-			global.Log.Warnf("解析预设回复 #%d 的更新时间 '%s' 失败: %v", resp.Id, resp.UpdatedAt, err)
-		}
-		updatedAtUnix := updatedAt.In(global.Tz).Unix()
+		updatedAtUnix := updatedAt.Unix()
 
 		// 使用内容的哈希值作为分组的键
 		contentHash := utils.Hash(resp.Content)

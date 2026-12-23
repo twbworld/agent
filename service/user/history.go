@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -29,18 +28,13 @@ func NewHistoryService() HistoryService {
 	return new(historyService)
 }
 
-func (s *historyService) convID(sessionID string) uint {
-	id, _ := strconv.ParseUint(sessionID, 10, 64)
-	return uint(id)
-}
-
 func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error) {
 	if global.RedisClient == nil {
 		return fetcher(ctx)
 	}
 
 	isForce := len(forceFetch) > 0 && forceFetch[0]
-	cID := s.convID(sessionID)
+	cID := utils.ParseUint(sessionID)
 
 	// 1. 尝试从 Redis 缓存优先读取
 	if !isForce {
@@ -114,7 +108,7 @@ func (s *historyService) Append(ctx context.Context, sessionID string, messages 
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
 	ttl := utils.GetTTLWithJitter(s.historyTTL())
-	return global.RedisClient.AppendToConversationHistory(ctx, s.convID(sessionID), ttl, messages...)
+	return global.RedisClient.AppendToConversationHistory(ctx, utils.ParseUint(sessionID), ttl, messages...)
 }
 
 func (s *historyService) Set(ctx context.Context, sessionID string, history []*schema.Message) error {
@@ -123,5 +117,5 @@ func (s *historyService) Set(ctx context.Context, sessionID string, history []*s
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
 	ttl := utils.GetTTLWithJitter(s.historyTTL())
-	return global.RedisClient.SetConversationHistory(ctx, s.convID(sessionID), history, ttl)
+	return global.RedisClient.SetConversationHistory(ctx, utils.ParseUint(sessionID), history, ttl)
 }

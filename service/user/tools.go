@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/cloudwego/eino/adk"
@@ -323,6 +324,8 @@ func (mw *toolSecurityMiddleware) WrapEnhancedInvokableToolCall(_ context.Contex
 			argCopy := *toolArgument
 			argCopy.Text = safeArgs
 			nextArg = &argCopy
+		} else if safeArgs != rawArgs {
+			nextArg = &schema.ToolArgument{Text: safeArgs}
 		}
 
 		res, err := endpoint(ctx, nextArg, opts...)
@@ -434,59 +437,6 @@ func (m *toolManager) errorRecoveryMiddleware() compose.InvokableToolMiddleware 
 	}
 }
 
-func (m *toolManager) securityMiddleware(sensitiveFields map[string][]string, sender common.Sender) compose.InvokableToolMiddleware {
-	return func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
-		return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
-			// 1. 执行前：参数身份鉴权与防注入覆写
-			if fields := sensitiveFields[input.Name]; len(fields) > 0 {
-				var safeUserID string
-				if sender.Identifier != nil {
-					safeUserID = *sender.Identifier
-				}
-				if safeUserID == "" {
-					if m.log != nil {
-						m.log.Warnf("[securityMiddleware] 拦截匿名用户调用敏感工具: %s", input.Name)
-					}
-					return &compose.ToolOutput{
-						Result: "执行失败: 当前用户未登录(无身份标识)，无法执行涉及用户数据的操作。",
-					}, nil
-				}
-
-				var argMap map[string]any
-				if err := json.Unmarshal([]byte(input.Arguments), &argMap); err != nil || argMap == nil {
-					argMap = make(map[string]any, len(fields))
-				}
-				for _, field := range fields {
-					argMap[field] = safeUserID
-				}
-				if newArgs, err := json.Marshal(argMap); err == nil {
-					input.Arguments = string(newArgs)
-				}
-			}
-
-			out, err := next(ctx, input)
-			if err != nil || out == nil {
-				return out, err
-			}
-
-			// 2. 执行后：数据归属越权校验
-			if !verifyToolResultOwnership(out.Result, sender) {
-				currentUserID := ""
-				if sender.Identifier != nil {
-					currentUserID = *sender.Identifier
-				}
-				if m.alert != nil {
-					alertMsg := fmt.Sprintf("🚨 安全拦截: 拒绝访问。检测到数据归属与当前用户(%s)不一致，工具: %s", currentUserID, input.Name)
-					m.alert.SendAlert(ctx, "mcp_tamper_"+currentUserID, alertMsg, 10*time.Minute)
-				}
-				out.Result = fmt.Sprintf("安全拦截: 拒绝访问。数据归属与当前用户(%s)不一致。", currentUserID)
-			}
-
-			return out, nil
-		}
-	}
-}
-
 // verifyToolResultOwnership 检查工具返回的数据是否属于当前用户
 func verifyToolResultOwnership(rawResult string, sender common.Sender) bool {
 	var resultData map[string]any
@@ -495,12 +445,13 @@ func verifyToolResultOwnership(rawResult string, sender common.Sender) bool {
 	}
 
 	var dataUserID string
-	if v, ok := resultData[common.MCPArgUserId]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
-	} else if v, ok := resultData["userId"]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
-	} else if v, ok := resultData["uid"]; ok {
-		dataUserID = fmt.Sprintf("%v", v)
+	for _, field := range [...]string{common.MCPArgUserId, "userId", "uid"} {
+		if v, ok := resultData[field]; ok && v != nil {
+			if formatted := formatIdentifierValue(v); formatted != "" {
+				dataUserID = formatted
+				break
+			}
+		}
 	}
 
 	if dataUserID == "" {
@@ -512,4 +463,25 @@ func verifyToolResultOwnership(rawResult string, sender common.Sender) bool {
 		currentUserID = *sender.Identifier
 	}
 	return dataUserID == currentUserID
+}
+
+// formatIdentifierValue 统一按十进制格式化整型与浮点整数，避免 JSON 数字以科学计数法比对失败
+func formatIdentifierValue(v any) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case float64:
+		if float64(int64(val)) == val {
+			return strconv.FormatInt(int64(val), 10)
+		}
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	case int:
+		return strconv.Itoa(val)
+	default:
+		return fmt.Sprintf("%v", val)
+	}
 }

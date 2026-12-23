@@ -1,10 +1,11 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -136,8 +137,8 @@ func (s *keywordService) ListItems(ctx context.Context) ([]*common.KnowledgeItem
 	}
 
 	// 按更新时间降序排序
-	sort.Slice(knowledgeItems, func(i, j int) bool {
-		return knowledgeItems[i].UpdatedAt > knowledgeItems[j].UpdatedAt
+	slices.SortFunc(knowledgeItems, func(a, b *common.KnowledgeItem) int {
+		return cmp.Compare(b.UpdatedAt, a.UpdatedAt)
 	})
 
 	return knowledgeItems, nil
@@ -205,7 +206,10 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 	}
 
 	// 4. 调度一个延迟后的“延迟重同步校准”任务
-	debounceDelay := time.Duration(*global.Config().Ai.KeywordReloadDebounce) * time.Second
+	var debounceDelay time.Duration
+	if cfg := global.Config(); cfg != nil && cfg.Ai.KeywordReloadDebounce != nil {
+		debounceDelay = time.Duration(*cfg.Ai.KeywordReloadDebounce) * time.Second
+	}
 	s.taskManager.DebounceKeywordReload(debounceDelay)
 
 	return nil
@@ -348,10 +352,12 @@ func (s *keywordService) purgeLocalCaches(ctx context.Context, deletedResponses 
 			global.Log.Debugf("精准清理内存缓存: %v", shortCodesToDel)
 
 			// 清理 Redis
-			if _, err := dao.App.KeywordsDB.DeleteKeywordsFromRedis(gCtx, shortCodesToDel); err != nil {
-				return fmt.Errorf("精准清理 Redis 失败: %w", err)
+			if global.RedisClient != nil {
+				if _, err := dao.App.KeywordsDB.DeleteKeywordsFromRedis(gCtx, shortCodesToDel); err != nil {
+					return fmt.Errorf("精准清理 Redis 失败: %w", err)
+				}
+				global.Log.Debugf("精准清理 Redis 缓存: %v", shortCodesToDel)
 			}
-			global.Log.Debugf("精准清理 Redis 缓存: %v", shortCodesToDel)
 			return nil
 		})
 	}

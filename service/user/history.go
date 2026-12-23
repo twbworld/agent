@@ -16,7 +16,7 @@ import (
 // HistoryService 定义会话历史缓存服务接口（渠道无关）
 type HistoryService interface {
 	// GetOrFetch 封装“缓存优先+防击穿分布式锁”回源逻辑
-	GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error)
+	GetOrFetch(ctx context.Context, sessionID string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error)
 	// Append 原子追加消息并刷新带抖动的 TTL
 	Append(ctx context.Context, sessionID string, messages ...*schema.Message) error
 	// Set 直接覆盖写入 Redis 历史记录缓存
@@ -34,7 +34,7 @@ func (s *historyService) convID(sessionID string) uint {
 	return uint(id)
 }
 
-func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, currentMessage string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error) {
+func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error) {
 	if global.RedisClient == nil {
 		return fetcher(ctx)
 	}
@@ -52,14 +52,28 @@ func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, curre
 
 	// 2. 缓存未命中，使用分布式锁防止缓存击穿
 	lockKey := fmt.Sprintf("%s%s", redis.KeyPrefixHistoryLock, sessionID)
-	lockExpiry := time.Duration(global.Config().Redis.HistoryLockExpiry) * time.Second
+	lockExpiry := 10 * time.Second
+	if cfg := global.Config(); cfg != nil && cfg.Redis.HistoryLockExpiry > 0 {
+		lockExpiry = time.Duration(cfg.Redis.HistoryLockExpiry) * time.Second
+	}
 	agentID, _ := os.Hostname()
 
 	locked, err := global.RedisClient.SetNX(ctx, lockKey, agentID, lockExpiry).Result()
-	if err != nil || !locked {
+	if err != nil {
+		// Redis 异常时直接降级回源，不阻塞会话链路
+		return fetcher(ctx)
+	}
+	if !locked {
 		// 未获取到锁，等待并发回源的协程写入完成后重试读取
-		time.Sleep(200 * time.Millisecond)
-		return global.RedisClient.GetConversationHistory(ctx, cID)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		if history, readErr := global.RedisClient.GetConversationHistory(ctx, cID); readErr == nil && history != nil {
+			return history, nil
+		}
+		return fetcher(ctx)
 	}
 
 	// 使用独立 Background 上下文，保证上游请求超时/取消时锁仍能被安全释放
@@ -87,12 +101,19 @@ func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, curre
 	return history, nil
 }
 
+func (s *historyService) historyTTL() int64 {
+	if cfg := global.Config(); cfg != nil && cfg.Redis.ConversationHistoryTTL != nil && *cfg.Redis.ConversationHistoryTTL > 0 {
+		return *cfg.Redis.ConversationHistoryTTL
+	}
+	return 3600
+}
+
 func (s *historyService) Append(ctx context.Context, sessionID string, messages ...*schema.Message) error {
 	if global.RedisClient == nil || len(messages) == 0 {
 		return nil
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
-	ttl := utils.GetTTLWithJitter(*global.Config().Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(s.historyTTL())
 	return global.RedisClient.AppendToConversationHistory(ctx, s.convID(sessionID), ttl, messages...)
 }
 
@@ -101,6 +122,6 @@ func (s *historyService) Set(ctx context.Context, sessionID string, history []*s
 		return nil
 	}
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
-	ttl := utils.GetTTLWithJitter(*global.Config().Redis.ConversationHistoryTTL)
+	ttl := utils.GetTTLWithJitter(s.historyTTL())
 	return global.RedisClient.SetConversationHistory(ctx, s.convID(sessionID), history, ttl)
 }

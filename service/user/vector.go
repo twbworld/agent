@@ -47,7 +47,6 @@ type VectorService interface {
 }
 
 type vectorService struct {
-	alert         common.AlertService
 	llmProvider   func() llm.Service
 	rewriteRunner *llm.StructuredRunner[queryRewriteResult]
 
@@ -56,12 +55,11 @@ type vectorService struct {
 	mqRetriever  einoretriever.Retriever
 }
 
-func NewVectorService(alert common.AlertService) VectorService {
+func NewVectorService(_ common.AlertService) VectorService {
 	parser := schema.NewMessageJSONParser[queryRewriteResult](&schema.MessageJSONParseConfig{
 		ParseFrom: schema.MessageParseFromContent,
 	})
 	return &vectorService{
-		alert:       alert,
 		llmProvider: func() llm.Service { return global.LLMService },
 		rewriteRunner: llm.NewStructuredRunner[queryRewriteResult](
 			enum.LLMRoleTriage,
@@ -101,7 +99,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		defer cancel()
 	}
 
-	mqRetriever, err := s.getMultiQueryRetriever(searchCtx, maxQueries)
+	mqRetriever, err := s.getMultiQueryRetriever(maxQueries)
 	if err != nil {
 		if global.Log != nil {
 			global.Log.Warnf("构建 MultiQuery 检索器失败，降级单句检索: %v", err)
@@ -115,7 +113,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, nil
+			return nil, cmp.Or(ctx.Err(), err)
 		}
 		// 个别子查询非中断类异常时，若预算尚余则回退单句检索兜底
 		if searchCtx.Err() == nil {
@@ -147,8 +145,11 @@ func (s *vectorService) searchSingle(ctx context.Context, query string, topK int
 
 	results, err := dao.App.VectorDB.Search(searchCtx, query, topK, minSimilarity)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, context.Canceled) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, cmp.Or(ctx.Err(), err)
 		}
 		if errors.Is(err, embedding.ErrEmbeddingDown) {
 			return nil, fmt.Errorf("为查询文本创建向量失败: %w", err)
@@ -166,7 +167,7 @@ func (s *vectorService) canRewrite(llmSvc llm.Service) bool {
 	return err == nil
 }
 
-func (s *vectorService) getMultiQueryRetriever(ctx context.Context, maxQueries int) (einoretriever.Retriever, error) {
+func (s *vectorService) getMultiQueryRetriever(maxQueries int) (einoretriever.Retriever, error) {
 	s.mqMu.RLock()
 	if s.mqRetriever != nil && s.mqMaxQueries == maxQueries {
 		ret := s.mqRetriever
@@ -181,7 +182,7 @@ func (s *vectorService) getMultiQueryRetriever(ctx context.Context, maxQueries i
 		return s.mqRetriever, nil
 	}
 
-	ret, err := multiquery.NewRetriever(ctx, &multiquery.Config{
+	ret, err := multiquery.NewRetriever(context.Background(), &multiquery.Config{
 		RewriteHandler: s.rewriteQueries,
 		MaxQueriesNum:  maxQueries,
 		OrigRetriever:  &dynamicVectorRetriever{},

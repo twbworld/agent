@@ -250,8 +250,11 @@ func runSyncClassifyNode(ctx context.Context, in knowledgeSyncInput) (struct{}, 
 		isSemantic, exactRule := in.Manager.classifyResponse(resp)
 
 		if in.Mode == syncModeFull {
-			updatedAt, _ := time.Parse(time.RFC3339Nano, resp.UpdatedAt)
-			if updatedAt.IsZero() {
+			updatedAt, err := time.Parse(time.RFC3339Nano, resp.UpdatedAt)
+			if err != nil {
+				updatedAt, err = time.ParseInLocation(time.DateTime, resp.UpdatedAt, global.Tz)
+			}
+			if err != nil || updatedAt.IsZero() {
 				updatedAt = time.Now().In(global.Tz)
 			}
 			if updatedAt.After(latestSyncTime) {
@@ -473,13 +476,15 @@ func (m *Manager) KeywordReloader(ctx context.Context) error {
 		}
 	}
 
-	// 增加“自冷却”机制，避免短时间内重复执行
-	minSyncInterval := time.Duration(*global.Config().Ai.KeywordSyncInterval) * time.Second
-	if !lastSyncTime.IsZero() && time.Since(lastSyncTime) < minSyncInterval {
-		if global.Log != nil {
-			global.Log.Infof("距离上次成功同步不足 %v，跳过本次任务", minSyncInterval)
+	// “自冷却”机制，避免短时间内重复执行
+	if cfg := global.Config(); cfg != nil && cfg.Ai.KeywordSyncInterval != nil && *cfg.Ai.KeywordSyncInterval > 0 {
+		minSyncInterval := time.Duration(*cfg.Ai.KeywordSyncInterval) * time.Second
+		if !lastSyncTime.IsZero() && time.Since(lastSyncTime) < minSyncInterval {
+			if global.Log != nil {
+				global.Log.Infof("距离上次成功同步不足 %v，跳过本次任务", minSyncInterval)
+			}
+			return nil
 		}
-		return nil
 	}
 
 	// 2. 从Chatwoot拉取全量数据

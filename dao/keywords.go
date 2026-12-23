@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	redisv8 "github.com/go-redis/redis/v8"
 	"github.com/twbworld/agent/global"
 	"github.com/twbworld/agent/internal/chatwoot"
 	"github.com/twbworld/agent/internal/redis"
@@ -107,7 +106,7 @@ func (d *KeywordsDB) ReleaseSyncLock(ctx context.Context, agentID string) error 
 
 	// 确保只有持有锁的实例才能释放锁
 	val, err := global.RedisClient.Get(ctx, redis.KeySyncCannedResponsesLock).Result()
-	if err != nil && err != redisv8.Nil {
+	if err != nil && !errors.Is(err, redis.ErrNil) {
 		return fmt.Errorf("获取锁值失败: %w", err)
 	}
 	if val == agentID {

@@ -24,7 +24,7 @@ func (m *Manager) MCPCapabilitiesReloader(ctx context.Context, mcpName ...string
 
 	// 若启动时未能成功初始化，在此处进行惰性自愈初始化
 	if global.MCPService == nil {
-		client, err := mcp.NewClient(ctx, global.Log, mcpConfigs, global.Version, global.Config().ProjectName)
+		client, err := mcp.NewClient(ctx, global.Log, mcpConfigs)
 		if err != nil {
 			return fmt.Errorf("延迟初始化MCP服务失败: %w", err)
 		}

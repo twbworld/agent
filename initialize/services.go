@@ -260,7 +260,6 @@ func checkLLMModels(ctx context.Context, baseURL, auth string) error {
 }
 
 // initLLMEmbedding 初始化向量化服务
-// initLLMEmbedding 初始化向量化服务
 func (i *Initializer) initLLMEmbedding(ctx context.Context) error {
 	cfg := global.Config().LLMEmbedding
 	if cfg.Url == "" || cfg.Model == "" {
@@ -302,22 +301,10 @@ func (i *Initializer) initVectorDB(ctx context.Context) error {
 		return nil
 	}
 
-	var (
-		client vector.Service
-		err    error
-	)
-
-	// 按驱动类型初始化，便于后续平滑扩展 Milvus / Redis / ES 等 Eino 后端
-	switch cfg.Type {
-	case enum.VectorDBQdrant, "":
-		client, err = vector.NewQdrantClient(cfg.Url, cfg.Auth)
-	default:
-		global.VectorDB = nil
-		return fmt.Errorf("不支持的向量数据库类型: %s", cfg.Type)
-	}
+	client, err := vector.NewService(cfg)
 	if err != nil {
 		global.VectorDB = nil
-		return fmt.Errorf("VectorDB客户端创建失败: %v", err)
+		return fmt.Errorf("VectorDB客户端创建失败: %w", err)
 	}
 
 	hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -349,7 +336,7 @@ func (i *Initializer) initMCP(ctx context.Context) error {
 		global.MCPService = nil
 		return nil
 	}
-	client, err := mcp.NewClient(ctx, global.Log, global.Config().MCPServers, global.Version, global.Config().ProjectName)
+	client, err := mcp.NewClient(ctx, global.Log, global.Config().MCPServers)
 	if err != nil {
 		return err
 	}

@@ -221,13 +221,15 @@ func (p *promptManager) buildContextPrompt(scene string, sender common.Sender) s
 		if value == nil {
 			continue
 		}
-		if vStr, ok := value.(string); ok && vStr != "" {
+		if vStr, ok := value.(string); ok {
+			if vStr == "" {
+				continue
+			}
 			fmt.Fprintf(&attrBuilder, "\n- %s: %s", key, vStr)
-			hasContent = true
-		} else if _, ok := value.(string); !ok {
+		} else {
 			fmt.Fprintf(&attrBuilder, "\n- %s: %v", key, value)
-			hasContent = true
 		}
+		hasContent = true
 	}
 
 	if !hasContent {

@@ -90,15 +90,6 @@ func (d *VectorDB) Store(ctx context.Context, documents []*schema.Document, opts
 	return ids, nil
 }
 
-// BatchUpsert 将 Eino 文档批量写入向量数据库（保留兼容接口）
-func (d *VectorDB) BatchUpsert(ctx context.Context, documents []*schema.Document) (int, error) {
-	ids, err := d.Store(ctx, documents)
-	if err != nil {
-		return 0, err
-	}
-	return len(ids), nil
-}
-
 // PruneStale 清理已被删除的旧关键字
 func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, error) {
 	if global.VectorDB == nil {

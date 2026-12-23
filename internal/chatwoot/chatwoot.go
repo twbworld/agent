@@ -19,8 +19,6 @@ const (
 	MessageTypeIncoming ChatwootWebhook = "incoming"
 	// 从应用程序发送的消息。
 	MessageTypeOutgoing ChatwootWebhook = "outgoing"
-	// 对话中的最终用户。
-	SenderTypeContact ChatwootWebhook = "contact"
 )
 
 type SenderType string

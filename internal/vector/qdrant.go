@@ -339,7 +339,7 @@ func (q *qdrantRetriever) Retrieve(ctx context.Context, query string, opts ...ei
 			docs, err := q.inner.Retrieve(cbCtx, query, opts...)
 			if err != nil {
 				// 集合尚未创建或已被外部删除时按空结果降级，避免阻塞在线问答
-				if exists, checkErr := q.client.CollectionExists(ctx, q.collection); checkErr == nil && !exists {
+				if exists, checkErr := q.client.CollectionExists(cbCtx, q.collection); checkErr == nil && !exists {
 					return nil, nil
 				}
 				return nil, err

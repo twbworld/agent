@@ -191,16 +191,16 @@ func (a *chatwootAdapter) TransferToHuman(ctx context.Context, sessionID string,
 		userMsg = replyMsg[0]
 	}
 
-	// 第一阶段：并发执行“发送消息”和“创建仅客服可见的私密备注”
-	g, gCtx := errgroup.WithContext(ctx)
+	// 第一阶段：独立并发执行“发送消息”和“创建仅客服可见的私密备注”，互不因对方失败而取消
+	var g errgroup.Group
 	if reason != "" {
 		g.Go(func() error {
-			return global.ChatwootService.CreatePrivateNote(gCtx, uint(convID), string(reason))
+			return global.ChatwootService.CreatePrivateNote(ctx, uint(convID), string(reason))
 		})
 	}
 	if userMsg != "" {
 		g.Go(func() error {
-			return global.ChatwootService.CreateMessage(gCtx, uint(convID), userMsg)
+			return global.ChatwootService.CreateMessage(ctx, uint(convID), userMsg)
 		})
 	}
 	_ = g.Wait()
@@ -224,10 +224,14 @@ func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, a
 	if err != nil || global.ChatwootService == nil {
 		return err
 	}
+	cfg := global.Config()
+	if cfg == nil {
+		return nil
+	}
 
-	preSalesID := global.Config().Chatwoot.Teams.PreSalesID
-	afterSalesID := global.Config().Chatwoot.Teams.AfterSalesID
-	defaultID := global.Config().Chatwoot.Teams.DefaultID
+	preSalesID := cfg.Chatwoot.Teams.PreSalesID
+	afterSalesID := cfg.Chatwoot.Teams.AfterSalesID
+	defaultID := cfg.Chatwoot.Teams.DefaultID
 
 	var targetTeamID int
 	if attrs.GoodsID != "" && preSalesID > 0 {
@@ -251,21 +255,25 @@ func (a *chatwootAdapter) AssignSession(ctx context.Context, sessionID string, a
 }
 
 // FetchRemoteHistory 从 Chatwoot 拉取原生会话历史，做引用拼接与上下文清洗
-func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID string, currentMsg string) ([]*schema.Message, error) {
+func (a *chatwootAdapter) FetchRemoteHistory(ctx context.Context, sessionID string) ([]*schema.Message, error) {
 	convID, err := strconv.ParseUint(sessionID, 10, 64)
 	if err != nil || global.ChatwootService == nil {
 		return nil, err
 	}
+	cfg := global.Config()
+	if cfg == nil {
+		return nil, errors.New("全局配置未初始化")
+	}
 
-	rawMsgs, err := global.ChatwootService.GetConversationMessages(ctx, uint(global.Config().Chatwoot.AccountId), uint(convID))
+	rawMsgs, err := global.ChatwootService.GetConversationMessages(ctx, uint(cfg.Chatwoot.AccountId), uint(convID))
 	if err != nil {
 		return nil, err
 	}
 
 	// 计算历史消息的最大保留时间，过滤远古对话
 	var historyMaxAgeCutoff int64
-	if *global.Config().Ai.HistoryMaxAge > 0 {
-		historyMaxAgeCutoff = time.Now().Unix() - *global.Config().Ai.HistoryMaxAge
+	if cfg.Ai.HistoryMaxAge != nil && *cfg.Ai.HistoryMaxAge > 0 {
+		historyMaxAgeCutoff = time.Now().Unix() - *cfg.Ai.HistoryMaxAge
 	}
 
 	// 第一次遍历：构建消息ID到内容的映射，便于快速回溯引用消息内容

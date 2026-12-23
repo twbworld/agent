@@ -6,6 +6,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,22 +39,20 @@ func NewDashboardService() DashboardService {
 }
 
 func (s *dashboardService) getClientName() (string, error) {
-	var clientName string
-	// 优先使用preferredMCPClient客户端
-	if _, ok := global.Config().MCPServers[preferredMCPClient]; ok {
-		clientName = preferredMCPClient
-	} else {
-		// 如果找不到，则回退到选择第一个可用的客户端，并发出警告
-		for name := range global.Config().MCPServers {
-			clientName = name // 使用第一个可用的客户端名称
-			global.Log.Warnf("未找到首选的MCP客户端 '%s'，已回退到使用第一个可用的客户端 '%s'", preferredMCPClient, clientName)
-			break
-		}
-	}
-
-	if clientName == "" {
+	cfg := global.Config()
+	if cfg == nil || len(cfg.MCPServers) == 0 {
 		return "", errors.New("未配置任何MCP服务客户端")
 	}
+
+	// 优先使用preferredMCPClient客户端
+	if _, ok := cfg.MCPServers[preferredMCPClient]; ok {
+		return preferredMCPClient, nil
+	}
+
+	// 若找不到，按客户端名称字典序确定性回退
+	names := slices.Sorted(maps.Keys(cfg.MCPServers))
+	clientName := names[0]
+	global.Log.Warnf("未找到首选的MCP客户端 '%s'，已回退到使用第一个可用的客户端 '%s'", preferredMCPClient, clientName)
 	return clientName, nil
 }
 

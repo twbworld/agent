@@ -34,7 +34,6 @@ type ChatService interface {
 
 type chatService struct {
 	async            serviceCommon.AsyncService
-	alert            serviceCommon.AlertService
 	vector           VectorService
 	history          HistoryService
 	llm              LLMService
@@ -44,10 +43,9 @@ type chatService struct {
 	transferKeywords map[string]struct{}
 }
 
-func NewChatService(async serviceCommon.AsyncService, alert serviceCommon.AlertService, vector VectorService, history HistoryService, llm LLMService) ChatService {
+func NewChatService(async serviceCommon.AsyncService, _ serviceCommon.AlertService, vector VectorService, history HistoryService, llm LLMService) ChatService {
 	s := &chatService{
 		async:        async,
-		alert:        alert,
 		vector:       vector,
 		history:      history,
 		llm:          llm,
@@ -86,8 +84,11 @@ func (s *chatService) matchCannedResponse(content string) (string, bool) {
 
 	// 匹配"预设回复"的关键字
 	global.CannedResponses.RLock()
-	answer, _ := global.CannedResponses.Data[trimmed]
+	answer, ok := global.CannedResponses.Data[trimmed]
 	global.CannedResponses.RUnlock()
+	if !ok {
+		return "", false
+	}
 	return answer, false
 }
 
@@ -174,11 +175,13 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 			global.RedisClient.Del(context.Background(), fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, msg.SessionID))
 		}
 
-		s.async.GoSafe(func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.history.Append(bgCtx, msg.SessionID, schema.AssistantMessage(msg.Content, nil))
-		})
+		if s.history != nil {
+			s.async.GoSafe(func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = s.history.Append(bgCtx, msg.SessionID, schema.AssistantMessage(msg.Content, nil))
+			})
+		}
 		return
 	}
 
@@ -207,41 +210,54 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 	// 收到用户消息时刷新人工模式宽限期
 	s.refreshHumanModeGracePeriod(context.Background(), msg.SessionID)
 
-	// 附件暂不支持AI处理，直接转人工
+	// 附件暂不支持AI处理，取消在途任务并异步转人工
 	if msg.HasAttachments {
-		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgUnsupportedAttachment))
+		s.cancelRunningTask(msg.SessionID)
+		s.async.GoSafe(func() {
+			s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgUnsupportedAttachment))
+		})
 		return
 	}
 
-	// 提示词过长保护，转人工处理
-	if maxLen := *global.Config().Ai.MaxPromptLength; maxLen > 0 && utf8.RuneCountInString(msg.Content) > int(maxLen) {
+	cfg := global.Config()
+
+	// 提示词过长保护，取消在途任务并异步转人工处理
+	if cfg != nil && cfg.Ai.MaxPromptLength != nil && *cfg.Ai.MaxPromptLength > 0 && utf8.RuneCountInString(msg.Content) > int(*cfg.Ai.MaxPromptLength) {
 		global.Log.Warnf("会话 %s 提问内容超长，转人工处理", msg.SessionID)
-		s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgPromptTooLong))
+		s.cancelRunningTask(msg.SessionID)
+		s.async.GoSafe(func() {
+			s.transferToHuman(context.Background(), adapter, msg.SessionID, enum.TransferToHuman3, nil, string(enum.ReplyMsgPromptTooLong))
+		})
 		return
 	}
+
+	timeoutSec := int64(60)
+	if cfg != nil && cfg.Ai.AsyncJobTimeout > 0 {
+		timeoutSec = cfg.Ai.AsyncJobTimeout
+	}
+	asyncCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	// 在启动协程前同步登记凭证，确保按消息到达顺序严格抢占旧任务
+	s.storeTask(msg.SessionID, msg.MessageID, cancel)
 
 	// 开启异步任务管控与处理链路
 	s.async.GoSafe(func() {
-		timeout := time.Duration(global.Config().Ai.AsyncJobTimeout) * time.Second
-		asyncCtx, cancel := context.WithTimeout(context.Background(), timeout)
-
-		// 登记当前任务持有凭证，自动中断同一会话未完成的历史旧任务
-		s.storeTask(msg.SessionID, msg.MessageID, cancel)
-
+		var typingStarted bool
 		defer func() {
-			// 仅当当前任务未被新消息顶替时才关闭 Typing 状态
-			if s.cleanupTask(msg.SessionID, msg.MessageID) {
-				_ = adapter.SendTyping(context.Background(), msg.SessionID, false)
+			// 仅当当前任务未被新消息顶替且已开启输入指示时才关闭 Typing 状态
+			if s.cleanupTask(msg.SessionID, msg.MessageID) && typingStarted {
+				typingCtx, typingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = adapter.SendTyping(typingCtx, msg.SessionID, false)
+				typingCancel()
 			}
 			cancel()
 		}()
 
-		s.processWorkflow(asyncCtx, adapter, msg)
+		s.processWorkflow(asyncCtx, adapter, msg, &typingStarted)
 	})
 }
 
 // processWorkflow 核心 Agent 对话编排流程（渠道前置守卫 -> Eino Graph -> 渠道后置输出与状态流转）
-func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage) {
+func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage, typingStarted *bool) {
 	defer func() {
 		if p := recover(); p != nil {
 			// 任务被主动取消时静默退出，避免脏日志
@@ -256,18 +272,10 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 		}
 	}()
 
-	// 1. 快速路径：同步匹配预设知识库与转人工关键词
+	// 1. 快速路径：优先拦截显式转人工关键词；普通预设回复需在人工守卫后执行，避免人工接待期抢答
 	answer, isTransfer := s.matchCannedResponse(msg.Content)
 	if isTransfer {
 		s.transferToHuman(ctx, adapter, msg.SessionID, enum.TransferToHuman1, nil)
-		return
-	}
-	if answer != "" {
-		_ = adapter.SendText(ctx, msg.SessionID, answer)
-		s.appendHistoryAsync(msg.SessionID,
-			schema.UserMessage(msg.Content),
-			schema.AssistantMessage(answer, nil),
-		)
 		return
 	}
 
@@ -277,8 +285,27 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 		return
 	}
 
+	if answer != "" {
+		if err := adapter.SendText(ctx, msg.SessionID, answer); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) && global.Log != nil {
+				global.Log.Warnf("会话 %s 发送预设回复失败: %v", msg.SessionID, err)
+			}
+			return
+		}
+		if isGracePeriodOverride {
+			s.resetSessionPendingAsync(adapter, msg.SessionID)
+		}
+		s.appendHistoryAsync(msg.SessionID,
+			schema.UserMessage(msg.Content),
+			schema.AssistantMessage(answer, nil),
+		)
+		return
+	}
+
 	// 开启下游输入中状态指示
-	_ = adapter.SendTyping(ctx, msg.SessionID, true)
+	if err := adapter.SendTyping(ctx, msg.SessionID, true); err == nil && typingStarted != nil {
+		*typingStarted = true
+	}
 
 	// 3. 执行纯 Eino Graph 编排图（并发向量检索/历史拉取 -> 准备与直出判断 -> 分诊 -> ReAct）
 	out, err := s.executeWorkflow(ctx, WorkflowInput{
@@ -286,11 +313,17 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 		Content:   msg.Content,
 		Sender:    common.Sender{CustomAttributes: msg.CustomAttrs, Identifier: msg.Identifier},
 		FetchHistory: func(fetchCtx context.Context) ([]*schema.Message, error) {
-			return adapter.FetchRemoteHistory(fetchCtx, msg.SessionID, msg.Content)
+			return adapter.FetchRemoteHistory(fetchCtx, msg.SessionID)
 		},
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, errHistoryFetch) {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		if errors.Is(err, errHistoryFetch) {
+			if global.Log != nil {
+				global.Log.Warnf("会话 %s 获取历史记录失败，中止本次AI响应: %v", msg.SessionID, err)
+			}
 			return
 		}
 		if !errors.Is(err, embedding.ErrEmbeddingDown) && !errors.Is(err, llm.ErrLLMDown) && global.Log != nil {
@@ -315,7 +348,12 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 			s.transferToHuman(transferCtx, adapter, msg.SessionID, out.TransferReason, out.Triage)
 		}
 	case workflowActionReply:
-		_ = adapter.SendText(ctx, msg.SessionID, out.Reply)
+		if err := adapter.SendText(ctx, msg.SessionID, out.Reply); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) && global.Log != nil {
+				global.Log.Errorf("会话 %s 发送AI回复失败: %v", msg.SessionID, err)
+			}
+			return
+		}
 
 		// 如果在宽限期内 AI 成功处理并回复，则将会话状态安全地改回机器人(pending)
 		if out.ResetPending && isGracePeriodOverride {
@@ -380,7 +418,7 @@ func (s *chatService) resetSessionPendingAsync(adapter channel.Adapter, sessionI
 }
 
 func (s *chatService) appendHistoryAsync(sessionID string, messages ...*schema.Message) {
-	if len(messages) == 0 {
+	if s.history == nil || len(messages) == 0 {
 		return
 	}
 	s.async.GoSafe(func() {
@@ -404,15 +442,18 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 		global.Log.Debugf("会话 %s 任务被主动取消（非超时），跳过转人工操作", sessionID)
 		return
 	}
-	// 1. 提前激活“人工模式宽限期”
-	s.activateHumanModeGracePeriod(context.Background(), sessionID)
+	opCtx, opCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer opCancel()
 
-	// 2. 同步设置转人工专属宽限期标志
-	gracePeriodPtr := global.Config().Ai.TransferGracePeriod
-	if gracePeriodPtr != nil && *gracePeriodPtr > 0 && !slices.Contains(noGracePeriodReasons, reason) {
+	// 1. 提前激活“人工模式宽限期”
+	s.activateHumanModeGracePeriod(opCtx, sessionID)
+
+	cfg := global.Config()
+	// 2. 同步设置转人工专属宽限期标志（独立于上游超时上下文，防止超时转人工写丢宽限期）
+	if cfg != nil && cfg.Ai.TransferGracePeriod != nil && *cfg.Ai.TransferGracePeriod > 0 && !slices.Contains(noGracePeriodReasons, reason) {
 		if global.RedisClient != nil {
 			key := fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, sessionID)
-			_ = global.RedisClient.Set(ctx, key, "1", time.Duration(*gracePeriodPtr)*time.Second).Err()
+			_ = global.RedisClient.Set(opCtx, key, "1", time.Duration(*cfg.Ai.TransferGracePeriod)*time.Second).Err()
 		}
 	}
 
@@ -433,8 +474,12 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 	// 4. Redis 防抖冷却，避免并发重发转接提示
 	shouldSendMessage := false
 	if userMsg != "" {
-		ttl := time.Duration(cmp.Or(global.Config().Ai.TransferMsgCooldown, 300)) * time.Second
-		if isExplicitRequest || global.RedisClient == nil || global.RedisClient.AcquireCooldown(ctx, redis.KeyPrefixTransferMsgSent, sessionID, ttl) {
+		var cooldownSec int64
+		if cfg != nil {
+			cooldownSec = cfg.Ai.TransferMsgCooldown
+		}
+		ttl := time.Duration(cmp.Or(cooldownSec, 300)) * time.Second
+		if isExplicitRequest || global.RedisClient == nil || global.RedisClient.AcquireCooldown(opCtx, redis.KeyPrefixTransferMsgSent, sessionID, ttl) {
 			shouldSendMessage = true
 		} else {
 			global.Log.Debugf("会话 %s 自动化转人工提示处于冷却中，跳过发送", sessionID)
@@ -457,7 +502,6 @@ func (s *chatService) transferToHuman(ctx context.Context, adapter channel.Adapt
 	_ = adapter.TransferToHuman(transferCtx, sessionID, enum.TransferToHuman(note), finalMsg)
 }
 
-// trimHistory 根据配置的轮数倒序修剪历史记录，防止长对话导致的 Token 溢出
 // trimHistory 根据配置的轮数倒序修剪历史记录，防止长对话导致的 Token 溢出
 func (s *chatService) trimHistory(history []*schema.Message, maxRounds int) []*schema.Message {
 	if len(history) == 0 || maxRounds <= 0 {
@@ -510,7 +554,10 @@ func (s *chatService) checkAndSendCard(ctx context.Context, adapter channel.Adap
 		_ = global.RedisClient.Del(bgCtx, lockKey)
 	}()
 
-	ttl := time.Duration(*global.Config().Ai.ItemCardTTL) * time.Second
+	var ttl time.Duration
+	if cfg := global.Config(); cfg != nil && cfg.Ai.ItemCardTTL != nil && *cfg.Ai.ItemCardTTL > 0 {
+		ttl = time.Duration(*cfg.Ai.ItemCardTTL) * time.Second
+	}
 
 	// 商品卡片发送校验
 	if attrs.GoodsID != "" {

@@ -84,14 +84,18 @@ func New(taskManager *task.Manager) *Initializer {
 	v.WatchConfig()
 	v.OnConfigChange(func(e fsnotify.Event) {
 		debouncer.Do(debounceDuration, func() {
-			fmt.Println("配置文件变化[djiads]: ", e.Name)
+			if global.Log != nil {
+				global.Log.Infof("配置文件变化: %s", e.Name)
+			}
 
 			oldConfig := global.Config() // 无锁获取配置的快照
 
 			// 反序列化到临时对象，避免直接污染全局变量
 			tmpConfig := new(config.Config)
 			if err := v.Unmarshal(tmpConfig); err != nil {
-				fmt.Println("热加载配置文件反序列化失败:", err)
+				if global.Log != nil {
+					global.Log.Warnf("热加载配置文件反序列化失败: %v", err)
+				}
 				return
 			}
 
@@ -176,10 +180,12 @@ func (i *Initializer) HandleConfigChange(ctx context.Context, oldConfig, newConf
 	}
 
 	if oldConfig.Debug != newConfig.Debug {
-		if newConfig.Debug {
-			global.Log.SetLevel(logrus.DebugLevel)
-		} else {
-			global.Log.SetLevel(logrus.InfoLevel)
+		if global.Log != nil {
+			if newConfig.Debug {
+				global.Log.SetLevel(logrus.DebugLevel)
+			} else {
+				global.Log.SetLevel(logrus.InfoLevel)
+			}
 		}
 		addReloaded("debug")
 	}
@@ -423,15 +429,6 @@ func handleConfig(c *config.Config) {
 	c.Ai.SummarizationTriggerMessages = cmp.Or(c.Ai.SummarizationTriggerMessages, new(20))
 	c.Ai.ReductionMaxToolResultLength = cmp.Or(c.Ai.ReductionMaxToolResultLength, new(4096))
 	c.Ai.ReductionClearTokens = cmp.Or(c.Ai.ReductionClearTokens, new(12000))
-	if c.Chatwoot.Teams.PreSalesID == 0 {
-		c.Chatwoot.Teams.PreSalesID = 0
-	}
-	if c.Chatwoot.Teams.AfterSalesID == 0 {
-		c.Chatwoot.Teams.AfterSalesID = 0
-	}
-	if c.Chatwoot.Teams.DefaultID == 0 {
-		c.Chatwoot.Teams.DefaultID = 0
-	}
 	c.Storage.StoragePath = cmp.Or(c.Storage.StoragePath, "agent/")
 }
 

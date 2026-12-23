@@ -35,13 +35,12 @@ type LLMService interface {
 }
 
 type llmService struct {
-	alert        serviceCommon.AlertService
 	prompts      llm.PromptManager
 	tools        ToolManager
 	triageRunner *llm.StructuredRunner[common.TriageResult]
 }
 
-func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, tools ToolManager) LLMService {
+func NewLLMService(_ serviceCommon.AlertService, prompts llm.PromptManager, tools ToolManager) LLMService {
 	setADKLangOnce.Do(func() {
 		adk.SetLanguage(adk.LanguageChinese)
 	})
@@ -49,7 +48,6 @@ func NewLLMService(alert serviceCommon.AlertService, prompts llm.PromptManager, 
 		ParseFrom: schema.MessageParseFromContent,
 	})
 	return &llmService{
-		alert:   alert,
 		prompts: prompts,
 		tools:   tools,
 		triageRunner: llm.NewStructuredRunner(
@@ -533,7 +531,10 @@ func (s *llmService) buildSummarizationMiddleware(ctx context.Context) adk.ChatM
 			ShouldFailover: func(ctx context.Context, _ *schema.Message, err error) bool {
 				return err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled)
 			},
-			GetFailoverModel: func(_ context.Context, fctx *summarization.FailoverContext) (model.BaseModel[*schema.Message], []*schema.Message, error) {
+			GetFailoverModel: func(ctx context.Context, fctx *summarization.FailoverContext) (model.BaseModel[*schema.Message], []*schema.Message, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
 				idx := fctx.Attempt - 1
 				if idx < 0 || idx >= len(failovers) {
 					return nil, nil, fctx.LastErr

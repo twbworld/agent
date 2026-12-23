@@ -211,7 +211,7 @@ func (s *chatService) runFetchHistoryNode(ctx context.Context, in WorkflowInput)
 			return nil, nil
 		}
 	}
-	history, err := s.history.GetOrFetch(ctx, in.SessionID, in.Content, fetcher)
+	history, err := s.history.GetOrFetch(ctx, in.SessionID, fetcher)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, cmp.Or(ctx.Err(), err)
@@ -242,8 +242,9 @@ func (s *chatService) runPrepareContextNode(ctx context.Context, in map[string]a
 			global.Log.Debugf("会话 %s 向量相似度命中直接回答: %.4f", input.SessionID, vectorResults[0].Similarity)
 		}
 		return WorkflowOutput{
-			Action: workflowActionReply,
-			Reply:  hitAnswer,
+			Action:       workflowActionReply,
+			Reply:        hitAnswer,
+			ResetPending: true,
 		}, nil
 	}
 
@@ -337,7 +338,13 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 
 	triage, err := s.llm.Triage(triageCtx, input.Content, triageHistory, triageQuestions, input.Sender)
 	if global.Log != nil {
-		global.Log.Debugf("分诊台结果====%+v", triage)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, llm.ErrLLMDown) {
+				global.Log.Warnf("会话 %s 分诊台降级跳过: %v", input.SessionID, err)
+			}
+		} else {
+			global.Log.Debugf("分诊台结果====%+v", triage)
+		}
 	}
 
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -392,9 +399,10 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 				global.Log.Debugf("[%s] 分诊台置信命中相关问题直接回答: [%s]", input.Content, hitAnswer)
 			}
 			return WorkflowOutput{
-				Action: workflowActionReply,
-				Reply:  hitAnswer,
-				Triage: triage,
+				Action:       workflowActionReply,
+				Reply:        hitAnswer,
+				ResetPending: true,
+				Triage:       triage,
 			}, nil
 		}
 	}

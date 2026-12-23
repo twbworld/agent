@@ -57,7 +57,7 @@ type client struct {
 }
 
 // NewClient 创建并初始化一个新的 MCP 服务客户端
-func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP, _, _ string) (Service, error) {
+func NewClient(ctx context.Context, log *logrus.Logger, mcpConfigs map[string]config.MCP) (Service, error) {
 	baseCtx, cancel := context.WithCancel(context.Background())
 	c := &client{
 		log:     log,

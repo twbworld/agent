@@ -34,11 +34,9 @@ type mockAsyncService struct {
 }
 
 func (m *mockAsyncService) GoSafe(fn func()) {
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	m.wg.Go(func() {
 		fn()
-	}()
+	})
 }
 
 func (m *mockAsyncService) Wait() {

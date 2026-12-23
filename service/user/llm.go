@@ -321,8 +321,7 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		}
 		if event.Err != nil {
 			// WillRetryError 只是“即将重试”的状态通知，不是最终报错，记日志后跳过即可
-			var willRetry *adk.WillRetryError
-			if errors.As(event.Err, &willRetry) {
+			if _, ok := errors.AsType[*adk.WillRetryError](event.Err); ok {
 				if global.Log != nil {
 					global.Log.Warnf("会话 %d LLM调用触发重试: %v", req.Conversation.ID, event.Err)
 				}

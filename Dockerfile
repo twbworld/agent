@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 FROM alpine:latest
 LABEL org.opencontainers.image.vendor="忐忑"
 LABEL org.opencontainers.image.authors="1174865138@qq.com"
-LABEL org.opencontainers.image.description="AI调度服务"
+LABEL org.opencontainers.image.description="基于 Go 与 Eino 的 Chatwoot 智能客服中间件，支持自适应 RAG 与 MCP"
 LABEL org.opencontainers.image.source="https://github.com/twbworld/agent"
 WORKDIR /app
 

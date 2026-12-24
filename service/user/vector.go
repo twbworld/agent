@@ -25,17 +25,18 @@ import (
 )
 
 const (
-	defaultVectorTopK              = 5
-	defaultVectorMinSimilarity     = 0.6
-	defaultVectorRewriteMinSim     = 0.45
-	defaultVectorDirectThreshold   = 0.85
-	defaultVectorMaxQueries        = 3
-	defaultVectorRewriteTimeoutSec = 3
-	rrfK                           = 60.0
-	fusionCosineWeight             = 0.85
-	fusionRRFWeight                = 0.15
+	defaultVectorTopK              = 5    // 默认每次向量检索返回条数
+	defaultVectorMinSimilarity     = 0.6  // 传给大模型当参考资料的最低相似度
+	defaultVectorRewriteMinSim     = 0.45 // 触发“问题改写”的最低相似度门槛
+	defaultVectorDirectThreshold   = 0.85 // 跳过大模型、直接回复的相似度门槛
+	defaultVectorMaxQueries        = 3    // 多查询总数上限（含原始问题本身）
+	defaultVectorRewriteTimeoutSec = 3    // 问题改写阶段的超时时间（秒）
+	rrfK                           = 60.0 // RRF 融合排序平滑常数，减弱排名靠后条目的权重衰减过快
+	fusionCosineWeight             = 0.85 // 融合排序权重：原始余弦相似度占 85%
+	fusionRRFWeight                = 0.15 // 融合排序权重：多路召回命中排名分占 15%
 )
 
+// 约束轻量模型按固定 JSON 格式返回改写后的问题列表
 const queryRewriteJSONSchema = `{"type":"object","properties":{"queries":{"type":"array","items":{"type":"string"},"description":"改写后的标准检索问法列表"}},"required":["queries"],"additionalProperties":false}`
 
 type queryRewriteResult struct {
@@ -54,7 +55,7 @@ type vectorSearchConfig struct {
 }
 
 type VectorService interface {
-	// 在向量数据库中搜索与查询最相似的文档。
+	// Search 在向量数据库中搜索与用户问题最相似的知识库条目
 	Search(ctx context.Context, query string) ([]dao.SearchResult, error)
 }
 
@@ -69,15 +70,19 @@ func NewVectorService(_ common.AlertService) VectorService {
 	})
 	return &vectorService{
 		llmProvider: func() llm.Service { return global.LLMService },
-		rewriteRunner: llm.NewStructuredRunner[queryRewriteResult](
+		// 改写链路复用分诊(triage)轻量模型；为了不拖慢检索耗时，不重试(0次)
+		rewriteRunner: llm.NewStructuredRunner(
 			enum.LLMRoleTriage,
 			parser,
-			llm.WithStructuredRetries[queryRewriteResult](0), // 检索改写对延迟敏感，失败直接走 Failover 或降级
+			llm.WithStructuredRetries[queryRewriteResult](0),
 			llm.WithStructuredLogger[queryRewriteResult](global.Log),
 		),
 	}
 }
 
+// Search 采用“两阶段自适应检索”：
+// 1. 先用用户原话直接检索；高分直接用，极低分直接跳过改写。
+// 2. 只有最高分落在模糊区间 [rewriteMinSim, directThreshold) 时，才调用小模型改写问题并并发二次检索。
 func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchResult, error) {
 	if global.VectorDB == nil || global.EmbeddingService == nil {
 		return nil, nil
@@ -92,13 +97,14 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 
 	cfg := readVectorSearchConfig(global.Config())
 	llmSvc := s.llmProvider()
+	// 仅在配置开启、改写上限>1、区间合理且分诊模型可用时，才允许进入二阶段改写
 	useMultiQuery := cfg.multiQueryEnabled &&
 		cfg.maxQueries > 1 &&
 		cfg.rewriteTimeoutSec > 0 &&
 		cfg.rewriteMinSim < cfg.directThreshold &&
 		s.canRewrite(llmSvc)
 
-	// 严格控制两阶段总超时预算：向量检索预算 +（可触发改写时的）改写预算
+	// 统一约束一二阶段的总超时预算，避免串联步骤无限拉长等待
 	totalCtx := ctx
 	if cfg.embTimeoutSec > 0 {
 		totalBudgetSec := cfg.embTimeoutSec
@@ -110,7 +116,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		defer cancelTotal()
 	}
 
-	// 一阶段：启用多查询时采用更宽松的探测下限，捕获处于临界区间、可被改写救回的候选
+	// 一阶段探测阈值：如果开启了多查询改写，用更低的阈值把处于临界区间的候选先捞出来
 	probeThreshold := cfg.minSimilarity
 	if useMultiQuery {
 		probeThreshold = min(cfg.minSimilarity, cfg.rewriteMinSim)
@@ -135,10 +141,9 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		return nil, err
 	}
 
-	// 分流判断：
-	// 1. 未启用改写 / 无命中 / 极低分(< rewriteMinSim)：跳过 LLM 扩写，按参考阈值过滤后直接返回
-	// 2. 高分命中(>= directThreshold)：跳过 LLM 扩写直接返回一阶段结果
-	// 3. 中间模糊区间[rewriteMinSim, directThreshold)：进入二阶段改写与增量检索
+	// 根据一阶段最高分决定是否触发二阶段改写：
+	// - 未查到结果或低于 rewriteMinSim：多半是订单查询等需要调工具的问题，不改写
+	// - 达到或超过 directThreshold：已经高置信命中，不需要多此一举改写
 	top1Sim := maxDocScore(stage1Docs)
 	if !useMultiQuery || len(stage1Docs) == 0 || top1Sim < cfg.rewriteMinSim {
 		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
@@ -151,7 +156,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		global.Log.Debugf("向量检索一阶段 top1=%.4f 落入模糊区间 [%.2f, %.2f)，触发多查询改写", top1Sim, cfg.rewriteMinSim, cfg.directThreshold)
 	}
 
-	// 二阶段 1) 轻量 LLM 改写（独立超时，失败或超时平滑降级为一阶段结果）
+	// 二阶段第 1 步：用小模型生成最多 maxQueries-1 个标准问法（失败或超时则直接退回一阶段结果）
 	rwQueries, err := s.rewriteQueries(totalCtx, ctx, llmSvc, trimmedQuery, cfg.maxQueries-1, cfg.rewriteTimeoutSec)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -166,7 +171,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
 	}
 
-	// 二阶段 2) 仅对新增改写问法并发向量检索，避免重复向量化与检索原始 query
+	// 二阶段第 2 步：对新增的改写问法并发检索（原始问题一阶段已查过，不重复查）
 	stage2Ctx := totalCtx
 	var cancelStage2 context.CancelFunc
 	if cfg.embTimeoutSec > 0 {
@@ -182,7 +187,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 				if errors.Is(retErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 					return cmp.Or(ctx.Err(), retErr)
 				}
-				// 单路改写检索超时或异常不阻断其他路与一阶段结果降级
+				// 单条改写检索失败只忽略这一路，不影响其他路和一阶段结果
 				if global.Log != nil {
 					global.Log.Warnf("二阶段改写查询 %q 检索失败，忽略该路结果: %v", q, retErr)
 				}
@@ -203,6 +208,7 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		return nil, ctx.Err()
 	}
 
+	// 汇总一阶段和二阶段所有命中的文档列表
 	docLists := make([][]*schema.Document, 0, 1+len(stage2Results))
 	docLists = append(docLists, stage1Docs)
 	hasStage2Docs := false
@@ -216,11 +222,12 @@ func (s *vectorService) Search(ctx context.Context, query string) ([]dao.SearchR
 		return parseFilteredDocs(stage1Docs, cfg.minSimilarity)
 	}
 
-	// 单次融合一阶段与二阶段结果，保持原始余弦分数语义并按参考阈值过滤
+	// 合并去重并重排后，按最终最低相似度过滤输出
 	fusedDocs := fuseMultiQueryDocs(docLists, cfg.topK, cfg.minSimilarity)
 	return parseFilteredDocs(fusedDocs, cfg.minSimilarity)
 }
 
+// retrieveDocs 调用底层向量检索器执行单次语义检索
 func (s *vectorService) retrieveDocs(ctx context.Context, query string, topK int64, scoreThreshold float32) ([]*schema.Document, error) {
 	ret, err := dao.App.VectorDB.Retriever(ctx, topK, scoreThreshold)
 	if err != nil {
@@ -251,7 +258,7 @@ func (s *vectorService) canRewrite(llmSvc llm.Service) bool {
 	return err == nil
 }
 
-// rewriteQueries 使用轻量 LLM 改写查询；仅返回去重后的新增改写问法，任何超时或异常均平滑降级
+// rewriteQueries 调用轻量模型改写用户问法，返回去重后的新增问法列表（不包含原句）
 func (s *vectorService) rewriteQueries(totalCtx, parentCtx context.Context, llmSvc llm.Service, trimmed string, maxRewrite int, timeoutSec int64) ([]string, error) {
 	if trimmed == "" || llmSvc == nil || maxRewrite <= 0 || timeoutSec <= 0 {
 		return nil, nil
@@ -263,7 +270,7 @@ func (s *vectorService) rewriteQueries(totalCtx, parentCtx context.Context, llmS
 	rewriteCtx, cancel := context.WithTimeout(totalCtx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	// 静态 System Prompt 在前以最大化 KV Cache 命中率，高频变化的原始问题置尾
+	// 固定系统提示词放前面，变化的用户原句放最后，便于复用模型端前缀缓存
 	messages := []*schema.Message{
 		schema.SystemMessage(string(enum.PromptQueryRewrite)),
 		schema.UserMessage(trimmed),
@@ -286,7 +293,7 @@ func (s *vectorService) rewriteQueries(totalCtx, parentCtx context.Context, llmS
 		return nil, nil
 	}
 
-	// 一阶段已完成原始 query 检索，预置 seen 排除原句，仅保留新增改写问法
+	// 预先放入原始问题，过滤掉空串、重复句和与原句完全相同的结果
 	queries := make([]string, 0, maxRewrite)
 	seen := make(map[string]struct{}, maxRewrite+1)
 	seen[trimmed] = struct{}{}
@@ -308,9 +315,10 @@ func (s *vectorService) rewriteQueries(totalCtx, parentCtx context.Context, llmS
 	return queries, nil
 }
 
-// fuseMultiQueryDocs 融合一阶段与二阶段多路召回结果：
-// 使用加权 RRF + 最大余弦相似度决定排序，但写回 doc.Score() 时严格保持原始余弦相似度 [0, 1] 语义，
-// 确保上游高相似度直出阈值与低阈值过滤逻辑不受量纲污染。
+// fuseMultiQueryDocs 合并一、二阶段多路检索结果：
+// 1. 按 source_id 把同一条知识库问答归并，记录它在各路中的最高余弦分和累计 RRF 排名分。
+// 2. 用“余弦相似度 + RRF”决定最终排名顺序。
+// 3. 写回 doc.Score() 时保留原始余弦相似度 [0, 1]，避免破坏外部 0.85 直接回复等阈值的判断标准。
 func fuseMultiQueryDocs(docLists [][]*schema.Document, topK int64, minSimilarity float32) []*schema.Document {
 	if len(docLists) == 0 {
 		return nil
@@ -329,7 +337,7 @@ func fuseMultiQueryDocs(docLists [][]*schema.Document, topK int64, minSimilarity
 		if len(list) == 0 {
 			continue
 		}
-		// 单路内同一 FAQ（按 source_id 归并）只取最高排名，防止多变体重复累加 RRF
+		// 同一条知识库条目在单次查询里可能因多个问法同时命中，只取最靠前的一次计入 RRF
 		seenInList := make(map[string]struct{}, len(list))
 		for rank, d := range list {
 			if d == nil {
@@ -366,10 +374,11 @@ func fuseMultiQueryDocs(docLists [][]*schema.Document, topK int64, minSimilarity
 		return nil
 	}
 
+	// 计算 RRF 理论最大值用于归一化到 [0, 1]，使其能和余弦分数按权重相加
 	maxPossibleRRF := float64(len(docLists)) / (rrfK + 1.0)
 	entries := make([]*fusedEntry, 0, len(agg))
 	for _, entry := range agg {
-		// 过滤全路均未达到最终参考阈值的探测文档，避免挤占 TopK 名额
+		// 剔除各路最高分仍未达到参考下限的探测结果
 		if minSimilarity > 0 && float32(entry.maxScore) < minSimilarity {
 			continue
 		}
@@ -406,6 +415,7 @@ func fuseMultiQueryDocs(docLists [][]*schema.Document, topK int64, minSimilarity
 	return result
 }
 
+// parseFilteredDocs 过滤掉低于阈值的结果，并转换为业务层的 SearchResult
 func parseFilteredDocs(docs []*schema.Document, minSimilarity float32) ([]dao.SearchResult, error) {
 	if len(docs) == 0 {
 		return nil, nil
@@ -442,6 +452,7 @@ func maxDocScore(docs []*schema.Document) float32 {
 	return maxScore
 }
 
+// canonicalDocKey 生成文档去重键，优先用 Chatwoot 预设回复 ID(source_id)
 func canonicalDocKey(doc *schema.Document) string {
 	if sid := dao.ExtractSourceID(doc.MetaData); sid > 0 {
 		return "src:" + strconv.FormatInt(sid, 10)

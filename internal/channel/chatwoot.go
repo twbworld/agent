@@ -82,13 +82,11 @@ func (a *chatwootAdapter) ParseRequest(c *gin.Context) (*InboundEvent, error) {
 		if err := json.Unmarshal(bodyBytes, &req); err != nil || req.Conversation.ID == 0 {
 			return nil, errors.New("解析消息失败或会话ID为空")
 		}
-		createdAt, _ := utils.ParseTime(req.CreatedAt, global.Tz)
-		if req.CreatedAt != "" {
+		createdAt, ok := utils.ParseTime(req.CreatedAt, global.Tz)
+		if !ok && req.CreatedAt != "" {
 			var err error
-			if err != nil {
-				// 兜底解析无时区偏移行格式 "YYYY-MM-DD HH:MM:SS"
-				createdAt, err = time.ParseInLocation(time.DateTime, req.CreatedAt, global.Tz)
-			}
+			// 兜底解析无时区偏移格式 "YYYY-MM-DD HH:MM:SS"
+			createdAt, err = time.ParseInLocation(time.DateTime, req.CreatedAt, global.Tz)
 			if err != nil {
 				// 兜底尝试解析秒级 Unix 时间戳字符串
 				if ts, parseErr := strconv.ParseInt(req.CreatedAt, 10, 64); parseErr == nil {

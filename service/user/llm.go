@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/filesystem"
 	"github.com/cloudwego/eino/adk/middlewares/patchtoolcalls"
+	"github.com/cloudwego/eino/adk/middlewares/reduction"
+	"github.com/cloudwego/eino/adk/middlewares/summarization"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
@@ -19,18 +23,15 @@ import (
 	"github.com/twbworld/agent/model/common"
 	"github.com/twbworld/agent/model/enum"
 	serviceCommon "github.com/twbworld/agent/service/common"
-
-	"github.com/cloudwego/eino/adk/filesystem"
-	"github.com/cloudwego/eino/adk/middlewares/reduction"
-	"github.com/cloudwego/eino/adk/middlewares/summarization"
-	"sync"
 )
 
+// 确保 Eino ADK 内置中间件（如摘要、工具截断提示）使用中文指令，只设置一次
 var setADKLangOnce sync.Once
 
 type LLMService interface {
+	// Triage 分析用户意图、情绪、紧急程度，并判断是否直接命中候选问题
 	Triage(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
-	// RunReActLoop 控制着LLM进行"思考-调用-观察"的多轮循环，并处理最终响应
+	// RunReActLoop 驱动大模型进行“思考 -> 调工具 -> 看结果 -> 再思考”的多轮循环，直到给出最终回复或转人工
 	RunReActLoop(ctx context.Context, req *common.ChatRequest, referenceDocs []dao.SearchResult, history []*schema.Message, sender common.Sender) (*common.LLMComplexResponse, []*schema.Message, error)
 }
 
@@ -55,7 +56,7 @@ func NewLLMService(_ serviceCommon.AlertService, prompts llm.PromptManager, tool
 			triageParser,
 			llm.WithStructuredRetries[common.TriageResult](1),
 			llm.WithStructuredLogger[common.TriageResult](global.Log),
-			// 拦截空 JSON 对象等缺少必填字段的异常输出，触发重试或 Failover
+			// 拦截空 JSON 对象等缺少必填字段的异常输出，触发重试或切换备选模型
 			llm.WithPostProcess(func(_ context.Context, res common.TriageResult) (common.TriageResult, error) {
 				if res.Intent == "" || res.Emotion == "" || res.Urgency == "" {
 					return res, errors.New("分诊结果缺少必填字段")
@@ -66,6 +67,7 @@ func NewLLMService(_ serviceCommon.AlertService, prompts llm.PromptManager, tool
 	}
 }
 
+// Triage 调用分诊(triage)角色模型，按严格 JSON Schema 输出结构化分诊结果
 func (s *llmService) Triage(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error) {
 	if global.LLMService == nil {
 		return nil, fmt.Errorf("LLM客户端未初始化")
@@ -74,7 +76,7 @@ func (s *llmService) Triage(ctx context.Context, content string, history []*sche
 		return nil, errors.New("Prompt服务未初始化")
 	}
 
-	// 按 Context(键已排序) -> RAG问题 -> 用户输入 的确定性顺序格式化提示词
+	// 按固定前缀顺序拼接分诊提示词，便于命中模型端缓存
 	messages, err := s.prompts.FormatTriage(ctx, llm.TriagePromptInput{
 		Content:            content,
 		History:            history,
@@ -85,7 +87,7 @@ func (s *llmService) Triage(ctx context.Context, content string, history []*sche
 		return nil, fmt.Errorf("格式化分诊台提示词失败: %w", err)
 	}
 
-	// 通过 Eino Chain 执行结构化输出（含代码块清洗、MessageParser 与容灾重试）
+	// 执行结构化输出链（含清理代码块、JSON 解析、字段校验和重试/备选模型切换）
 	triageResult, err := s.triageRunner.Run(
 		ctx,
 		global.LLMService,
@@ -103,7 +105,7 @@ func (s *llmService) Triage(ctx context.Context, content string, history []*sche
 	return &triageResult, nil
 }
 
-// buildTriageSchema 通过结构体反射生成基础 Schema，并绑定 enum 枚举与动态候选索引
+// buildTriageSchema 通过结构体反射生成基础 Schema，并动态限定意图/情绪/紧急度和匹配序号的合法取值
 func buildTriageSchema(questionCount int) *jsonschema.Schema {
 	r := jsonschema.Reflector{
 		AllowAdditionalProperties: false,
@@ -162,19 +164,18 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, errors.New("请求参数不能为空")
 	}
 
-	// 1. 准备上下文与基础组件
-	// 将会话 ID 写入 ctx，供 add_private_note 等工具内部读取，无需暴露给大模型
+	// 1. 准备上下文与工具列表
+	// 把会话 ID 放进 context，供 add_private_note 等本地工具内部读取，不暴露给大模型
 	if req.Conversation.ID != 0 {
 		ctx = WithConversationID(ctx, req.Conversation.ID)
 	}
 
-	// 获取主模型（agent 角色）
 	chatModel, err := global.LLMService.ChatModel(enum.LLMRoleAgent)
 	if err != nil {
 		return nil, nil, fmt.Errorf("获取Agent模型实例失败: %w", err)
 	}
 
-	// 装配本地+MCP工具；若启用 reduction 截断，额外挂载基于单次请求内存后端的只读 read_file 工具
+	// 合并 MCP 工具和本地工具；如果启用了超长结果截断，额外挂载 read_file 工具供模型按需读取完整内容
 	tools, err := s.tools.BuildAgentTools(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("装配工具列表失败: %w", err)
@@ -190,13 +191,12 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	}
 	tnCfg := s.tools.BuildToolsNodeConfig(ctx, tools)
 
-	// 最大循环轮数
 	maxRounds := 5
 	if cfg := global.Config(); cfg != nil && cfg.Ai.MaxReActRounds != nil && *cfg.Ai.MaxReActRounds > 0 {
 		maxRounds = int(*cfg.Ai.MaxReActRounds)
 	}
 
-	// 2. 格式化提示词（保留 KV Cache 前缀顺序：System -> 历史记录 -> 当前输入）
+	// 2. 格式化提示词（固定顺序：System -> History -> Context -> Docs -> Time -> UserQuestion）
 	messages, err := s.prompts.FormatAgent(ctx, llm.AgentPromptInput{
 		Content:       req.Content,
 		History:       history,
@@ -208,8 +208,9 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, nil, fmt.Errorf("格式化Agent提示词失败: %w", err)
 	}
 
-	// 3. 配置高可用中间件与上下文治理链路
-	// 挂载顺序：patchMW(修补悬空工具调用) -> reductionMW(工具截断/清理) -> securityMW(参数防注入与完整JSON越权校验) -> summarizationMW(长对话摘要)
+	// 3. 挂载中间件链路（顺序固定）：
+	// patchMW(补全历史中成对缺失的工具调用) -> reductionMW(超长结果截断/清理旧工具结果)
+	// -> securityMW(在截断前校验原始参数与返回值归属，防越权) -> summarizationMW(超长对话自动压缩)
 	patchMW, err := patchtoolcalls.New(ctx, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("初始化PatchToolCalls中间件失败: %w", err)
@@ -225,21 +226,20 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		handlers = append(handlers, summaryMW)
 	}
 
-	// 故障转移（Failover）：主模型彻底不可用时，按优先级依次切换备选模型
+	// 故障转移（Failover）：主模型重试耗尽或返回空内容时，依次切换备选模型
 	var failoverCfg *adk.ModelFailoverConfig[*schema.Message]
 	if failoverModels := global.LLMService.FailoverModels(enum.LLMRoleAgent); len(failoverModels) > 0 {
 		failoverCfg = &adk.ModelFailoverConfig[*schema.Message]{
 			MaxRetries: uint(len(failoverModels)),
 			ShouldFailover: func(ctx context.Context, outputMessage *schema.Message, outputErr error) bool {
-				// 如果是业务主动取消（如用户发新消息顶替旧任务），不切换模型，直接结束
+				// 如果是任务被新消息主动取消，不切换模型，直接退出
 				if ctx.Err() != nil || errors.Is(outputErr, context.Canceled) {
 					return false
 				}
-				// 主模型报错或返回空内容时，触发切换
 				return outputErr != nil || isEmptyModelOutput(outputMessage)
 			},
 			GetFailoverModel: func(_ context.Context, failoverCtx *adk.FailoverContext[*schema.Message]) (model.BaseModel[*schema.Message], []*schema.Message, error) {
-				// FailoverAttempt 从 1 开始计数，减 1 对应备选列表下标
+				// FailoverAttempt 从 1 开始计数，减 1 对应备选切片下标
 				idx := int(failoverCtx.FailoverAttempt) - 1
 				if idx < 0 || idx >= len(failoverModels) {
 					return nil, nil, failoverCtx.LastErr
@@ -249,28 +249,25 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		}
 	}
 
-	// 4. 组装 ADK ReAct Agent 并启动执行
+	// 4. 创建 ADK ChatModelAgent
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "customer_service_agent",
 		Description: "面向商城用户的智能客服 ReAct Agent",
 		Model:       chatModel,
-		// 注意：这里故意不填 Instruction，直接把上面 FormatAgent 拼好的 messages 喂给模型，
-		// 避免 ADK 二次修改或解析提示词，保证 KV Cache 缓存结构不变
+		// 这里故意不传 Instruction，由上面的 FormatAgent 直接构造完整 messages，避免 ADK 改动提示词顺序影响缓存命中
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: tnCfg,
-			// 声明“直返工具”：一旦模型调用 transfer_to_human，工具执行完后立刻终止循环，
-			// 不再把工具结果送回给模型继续思考
+			// 声明“直返工具”：一旦模型调用 transfer_to_human，工具执行完后直接结束循环，不再继续生成回复
 			ReturnDirectly: map[string]bool{
 				string(enum.ToolTransferToHuman): true,
 			},
 		},
 		MaxIterations: maxRounds,
 		Handlers:      handlers,
-		// 单次同模型重试策略：瞬时报错或模型抽风返回空内容时，最多重试 2 次
+		// 同模型瞬时重试：报错或输出为空时最多重试 2 次
 		ModelRetryConfig: &adk.ModelRetryConfig{
 			MaxRetries: 2,
 			ShouldRetry: func(ctx context.Context, retryCtx *adk.TypedRetryContext[*schema.Message]) *adk.TypedRetryDecision[*schema.Message] {
-				// 主动取消不重试
 				if ctx.Err() != nil || errors.Is(retryCtx.Err, context.Canceled) {
 					return &adk.TypedRetryDecision[*schema.Message]{Retry: false}
 				}
@@ -289,23 +286,22 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 				return &adk.TypedRetryDecision[*schema.Message]{Retry: false}
 			},
 		},
-		// 当主模型彻底失败（包括 ModelRetryConfig 重试耗尽抛出 RetryExhaustedError 后仍失败）时，按优先级切换成备选模型继续执行。
 		ModelFailoverConfig: failoverCfg,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("初始化ChatModelAgent失败: %w", err)
 	}
 
-	// 用 Runner 驱动 Agent 运行（关闭流式，等待每步完整产出）
+	// 使用非流式 Runner 执行多轮循环
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{
 		Agent:           agent,
 		EnableStreaming: false,
 	})
 
-	// 5. 消费 Runner 产出的事件流（每步模型回复、工具执行结果都会作为事件吐出）
+	// 5. 迭代读取本轮运行产生的所有事件（每次模型输出、每次工具返回都会产出事件）
 	iter := runner.Run(ctx, messages)
 	var (
-		intermediates     []*schema.Message // 只记录本轮 ReAct 新产生的中间消息（不含输入的 prompt/history）
+		intermediates     []*schema.Message // 只存本轮新产生的助手工具调用与工具结果消息，不含入参历史
 		transferTriggered bool
 		transferReason    enum.TransferToHuman
 		runErr            error
@@ -314,20 +310,20 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	for {
 		event, ok := iter.Next()
 		if !ok {
-			break // 必须读到迭代器彻底关闭，防止内部后台协程泄漏
+			break // 必须读到迭代器彻底结束，防止后台协程泄漏
 		}
 		if event == nil {
 			continue
 		}
 		if event.Err != nil {
-			// WillRetryError 只是“即将重试”的状态通知，不是最终报错，记日志后跳过即可
+			// WillRetryError 只是“即将触发重试”的通知事件，记日志后继续等后续结果
 			if _, ok := errors.AsType[*adk.WillRetryError](event.Err); ok {
 				if global.Log != nil {
 					global.Log.Warnf("会话 %d LLM调用触发重试: %v", req.Conversation.ID, event.Err)
 				}
 				continue
 			}
-			// 记录首个真正致命的错误，继续把迭代器排空后再处理
+			// 记录首个真正致命的错误，并继续把剩余事件排空
 			if runErr == nil {
 				runErr = event.Err
 			}
@@ -337,7 +333,6 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 			continue
 		}
 
-		// 从事件中提取新产生的单条消息（可能是 Assistant 调用工具，也可能是 Tool 返回结果）
 		mv := event.Output.MessageOutput
 		msg, msgErr := mv.GetMessage()
 		if msgErr != nil {
@@ -352,15 +347,15 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 
 		intermediates = append(intermediates, msg)
 
-		// 如果该条消息是转人工工具的直接返回结果，记录触发标志并解析具体原因
+		// 检测是否触发了直返转人工工具，并从结果里解析转人工原因
 		if mv.Role == schema.Tool && cmp.Or(msg.ToolName, mv.ToolName) == string(enum.ToolTransferToHuman) {
 			transferTriggered = true
 			transferReason = extractTransferReason(msg.Content)
 		}
 	}
 
-	// 6. 汇总最终结果并返回给 chat.go
-	// 超出最大思考轮数仍未完成，按“无法处理”兜底转人工
+	// 6. 汇总结果返回给 chat.go
+	// 超出最大思考轮数仍未收敛，按“无法处理”转人工
 	if errors.Is(runErr, adk.ErrExceedMaxIterations) {
 		if global.Log != nil {
 			global.Log.Warnf("会话 %d 超出了 ReAct 循环最大次数，强制兜底转人工。", req.Conversation.ID)
@@ -374,7 +369,6 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		return nil, intermediates, fmt.Errorf("调用LLM失败: %w", runErr)
 	}
 
-	// 命中转人工工具，直接通知外层执行转接
 	if transferTriggered {
 		return &common.LLMComplexResponse{
 			TransferToHuman: true,
@@ -382,8 +376,8 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 		}, intermediates, nil
 	}
 
-	// 正常回复：把最后一条纯文本助手消息拆出来作为 Reply，并从 intermediates 末尾移除；
-	// 这样 chat.go 后续把 [用户提问 + intermediates + Reply] 写入历史时，最终回复不会重复存两遍
+	// 正常生成回复时：把最后一条纯文本助手消息拆出来作为 Reply，并从 intermediates 末尾移除，
+	// 防止 chat.go 将 [用户输入 + intermediates + Reply] 写入 Redis 时把最终回复存重复
 	var finalReply string
 	if n := len(intermediates); n > 0 {
 		lastMsg := intermediates[n-1]
@@ -400,12 +394,12 @@ func (s *llmService) RunReActLoop(ctx context.Context, req *common.ChatRequest, 
 	}, intermediates, nil
 }
 
-// isEmptyModelOutput 判断模型是否返回了无意义的空消息（既没说话，也没调用工具）
+// isEmptyModelOutput 判断模型是否既没返回文本，也没调用任何工具
 func isEmptyModelOutput(msg *schema.Message) bool {
 	return msg == nil || (strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0)
 }
 
-// extractTransferReason 从转人工工具返回的 JSON 字符串中解析具体转人工原因
+// extractTransferReason 从转人工工具返回的 JSON 中读取具体原因
 func extractTransferReason(content string) enum.TransferToHuman {
 	var res struct {
 		Reason enum.TransferToHuman `json:"reason"`
@@ -429,6 +423,10 @@ func toReferenceDocs(docs []dao.SearchResult) []llm.ReferenceDoc {
 	}
 	return res
 }
+
+// buildReductionMiddleware 构建工具结果缩减中间件，同时返回单轮有效的内存存储后端：
+// - 单次结果超长：自动截断并写入内存文件，让模型通过 read_file 按需分段读取。
+// - 历史累积超限：清理较早的工具返回内容，仅保留最近 2 轮工具记录，节省上下文 Token。
 func (s *llmService) buildReductionMiddleware(ctx context.Context) (adk.ChatModelAgentMiddleware, filesystem.Backend) {
 	maxLengthForTrunc := 4096
 	maxTokensForClear := 12000
@@ -452,6 +450,7 @@ func (s *llmService) buildReductionMiddleware(ctx context.Context) (adk.ChatMode
 		memBackend = filesystem.NewInMemoryBackend()
 	}
 
+	// 这几个工具本身的返回简短或用于按需回读，不做截断与清理
 	excludeTools := []string{
 		readFileToolName,
 		string(enum.ToolTransferToHuman),
@@ -479,6 +478,8 @@ func (s *llmService) buildReductionMiddleware(ctx context.Context) (adk.ChatMode
 	return mw, memBackend
 }
 
+// buildSummarizationMiddleware 构建长对话自动摘要中间件：
+// 当消息数或 Token 数达到阈值时，使用 summary 模型把早期对话压缩成摘要，避免超出上下文长度
 func (s *llmService) buildSummarizationMiddleware(ctx context.Context) adk.ChatModelAgentMiddleware {
 	cfg := global.Config()
 	if cfg == nil || cfg.Ai.SummarizationEnabled == nil || !*cfg.Ai.SummarizationEnabled || global.LLMService == nil {
@@ -502,7 +503,7 @@ func (s *llmService) buildSummarizationMiddleware(ctx context.Context) adk.ChatM
 		triggerMessages = *cfg.Ai.SummarizationTriggerMessages
 	}
 
-	// 不覆盖 UserInstruction 与 Finalize，沿用 ADK 内建中文摘要指令及默认的近期用户原话回填后处理
+	// 不覆盖 UserInstruction 和 Finalize，沿用 ADK 默认中文摘要提示词及近期用户原话保留策略
 	sumCfg := &summarization.Config{
 		Model:        summaryModel,
 		ModelOptions: []model.Option{llm.WithDisableThinking()},
@@ -524,6 +525,7 @@ func (s *llmService) buildSummarizationMiddleware(ctx context.Context) adk.ChatM
 		},
 	}
 
+	// summary 模型异常时，按优先级切换备选模型生成摘要
 	if failovers := global.LLMService.FailoverModels(enum.LLMRoleSummary); len(failovers) > 0 {
 		sumCfg.Failover = &summarization.FailoverConfig{
 			MaxRetries: new(len(failovers)),

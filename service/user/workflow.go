@@ -72,15 +72,25 @@ type workflowState struct {
 	Triage          *common.TriageResult
 }
 
-// buildWorkflowGraph 构建并编译客服 AI 主链路 DAG
+// buildWorkflowGraph 定义并编译 AI 客服主处理流程的有向无环图（DAG）。
+// 整体执行顺序为：
+// 1. init_state 保存输入参数
+// 2. 并发执行 vector_search（向量检索）和 fetch_history（获取历史消息）
+// 3. prepare_context 汇总前两步结果，判断能否直接回复或转人工
+// 4. triage 调用小模型判断意图、情绪和紧急程度，判断能否直接回复或转人工
+// 5. react_agent 调用大模型和工具生成最终回复
 func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, WorkflowOutput], error) {
+	// 创建一个入参为 WorkflowInput、出参为 WorkflowOutput 的图。
+	// WithGenLocalState 会在每次执行该图时，自动创建一个独立的 workflowState 结构体，
+	// 供当前这一次执行里的各个节点读写共享数据（不同请求之间互相隔离）。
 	g := compose.NewGraph[WorkflowInput, WorkflowOutput](
 		compose.WithGenLocalState(func(_ context.Context) *workflowState {
 			return &workflowState{}
 		}),
 	)
 
-	// 入口状态写入节点：将只读入参沉淀到图状态，供后续并发/分支节点读取
+	// 节点 1：入口节点，把外部传入的 WorkflowInput 存进当前请求的 workflowState 里，
+	// 方便后面的节点（尤其是跳过中间入参的节点）随时读取原始请求信息。
 	if err := g.AddLambdaNode(nodeInit,
 		compose.InvokableLambda(func(ctx context.Context, in WorkflowInput) (WorkflowInput, error) {
 			if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
@@ -95,7 +105,9 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 		return nil, err
 	}
 
-	// 并发双路 I/O 节点，通过 OutputKey 汇聚为 map[string]any
+	// 节点 2 与节点 3：两个需要请求外部服务的节点（向量检索、拉取会话历史）。
+	// WithOutputKey 的作用是：当这两个节点并发执行并汇聚到下一个节点时，
+	// 框架会自动把它们的返回值放进一个 map[string]any 里，分别对应 "vector" 和 "history" 两个键。
 	if err := g.AddLambdaNode(nodeVectorSearch,
 		compose.InvokableLambda(s.runVectorSearchNode),
 		compose.WithOutputKey(outputKeyVector),
@@ -109,26 +121,32 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 		return nil, err
 	}
 
+	// 节点 4：上下文准备节点，接收上面并发节点汇总出来的 map[string]any。
 	if err := g.AddLambdaNode(nodePrepareContext, compose.InvokableLambda(s.runPrepareContextNode)); err != nil {
 		return nil, err
 	}
+	// 节点 5：意图与情绪识别节点（分诊）。
 	if err := g.AddLambdaNode(nodeTriage, compose.InvokableLambda(s.runTriageNode)); err != nil {
 		return nil, err
 	}
+	// 节点 6：ReAct 大模型推理与工具调用节点。
 	if err := g.AddLambdaNode(nodeReActAgent, compose.InvokableLambda(s.runReActAgentNode)); err != nil {
 		return nil, err
 	}
 
-	// 构建有向边与条件分支
+	// 下面开始连接各节点的执行路径：
+	// 起点 -> 入口节点
 	if err := g.AddEdge(compose.START, nodeInit); err != nil {
 		return nil, err
 	}
+	// 入口节点同时连向 vector_search 和 fetch_history，框架会并发执行这两个节点
 	if err := g.AddEdge(nodeInit, nodeVectorSearch); err != nil {
 		return nil, err
 	}
 	if err := g.AddEdge(nodeInit, nodeFetchHistory); err != nil {
 		return nil, err
 	}
+	// vector_search 和 fetch_history 都连向 prepare_context
 	if err := g.AddEdge(nodeVectorSearch, nodePrepareContext); err != nil {
 		return nil, err
 	}
@@ -136,6 +154,9 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 		return nil, err
 	}
 
+	// 条件分支 1：prepare_context 执行完后，如果已经得出直接回复或转人工的结论（Action != Continue），
+	// 就直接跳到 END 结束整张图；只有需要继续判断时，才进入 triage 节点。
+	// 第二个参数 map 用来向框架声明这个分支允许跳往的所有目标节点。
 	if err := g.AddBranch(nodePrepareContext, compose.NewGraphBranch(
 		func(_ context.Context, out WorkflowOutput) (string, error) {
 			if out.Action != workflowActionContinue {
@@ -151,6 +172,8 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 		return nil, err
 	}
 
+	// 条件分支 2：triage 执行完后，如果已经决定直接回复、拒答或转人工，就直接跳到 END 结束；
+	// 只有需要大模型进一步推理或查工具时，才进入 react_agent 节点。
 	if err := g.AddBranch(nodeTriage, compose.NewGraphBranch(
 		func(_ context.Context, out WorkflowOutput) (string, error) {
 			if out.Action != workflowActionContinue {
@@ -166,11 +189,14 @@ func (s *chatService) buildWorkflowGraph() (compose.Runnable[WorkflowInput, Work
 		return nil, err
 	}
 
+	// react_agent 执行完后直接结束流程
 	if err := g.AddEdge(nodeReActAgent, compose.END); err != nil {
 		return nil, err
 	}
 
-	// AllPredecessor 确保并发双路均完成后才汇聚，并正确传播 Branch 的 skip 状态
+	// 编译生成可执行对象：
+	// AllPredecessor 表示某个节点必须等它前面的所有前置节点都完成后才能开始执行
+	// （比如 prepare_context 必须等 vector_search 和 fetch_history 两个都跑完才会触发）。
 	return g.Compile(
 		context.Background(),
 		compose.WithGraphName("customer_service_workflow"),

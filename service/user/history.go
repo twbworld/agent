@@ -18,6 +18,8 @@ type HistoryService interface {
 	GetOrFetch(ctx context.Context, sessionID string, fetcher func(ctx context.Context) ([]*schema.Message, error), forceFetch ...bool) ([]*schema.Message, error)
 	// Append 原子追加消息并刷新带抖动的 TTL
 	Append(ctx context.Context, sessionID string, messages ...*schema.Message) error
+	// AppendIfExists 仅当缓存已存在时原子追加消息，返回是否实际追加
+	AppendIfExists(ctx context.Context, sessionID string, messages ...*schema.Message) (bool, error)
 	// Set 直接覆盖写入 Redis 历史记录缓存
 	Set(ctx context.Context, sessionID string, history []*schema.Message) error
 }
@@ -90,8 +92,10 @@ func (s *historyService) GetOrFetch(ctx context.Context, sessionID string, fetch
 		return nil, err
 	}
 
-	// 5. 写入 Redis 缓存供后续复用
-	_ = s.Set(ctx, sessionID, history)
+	// 5. 写入 Redis 缓存供后续复用（若任务已被新消息取消，则不写入可能缺失新消息的旧快照）
+	if ctx.Err() == nil {
+		_ = s.Set(ctx, sessionID, history)
+	}
 	return history, nil
 }
 
@@ -109,6 +113,14 @@ func (s *historyService) Append(ctx context.Context, sessionID string, messages 
 	// 增加 TTL 随机抖动，防止大规模会话缓存同时过期雪崩
 	ttl := utils.GetTTLWithJitter(s.historyTTL())
 	return global.RedisClient.AppendToConversationHistory(ctx, utils.ParseUint(sessionID), ttl, messages...)
+}
+
+func (s *historyService) AppendIfExists(ctx context.Context, sessionID string, messages ...*schema.Message) (bool, error) {
+	if global.RedisClient == nil || len(messages) == 0 {
+		return false, nil
+	}
+	ttl := utils.GetTTLWithJitter(s.historyTTL())
+	return global.RedisClient.AppendToConversationHistoryIfExists(ctx, utils.ParseUint(sessionID), ttl, messages...)
 }
 
 func (s *historyService) Set(ctx context.Context, sessionID string, history []*schema.Message) error {

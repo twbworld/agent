@@ -47,7 +47,10 @@ func (m *wfMockHistoryService) GetOrFetch(ctx context.Context, sessionID string,
 }
 
 func (m *wfMockHistoryService) Append(context.Context, string, ...*schema.Message) error { return nil }
-func (m *wfMockHistoryService) Set(context.Context, string, []*schema.Message) error     { return nil }
+func (m *wfMockHistoryService) AppendIfExists(context.Context, string, ...*schema.Message) (bool, error) {
+	return false, nil
+}
+func (m *wfMockHistoryService) Set(context.Context, string, []*schema.Message) error { return nil }
 
 type wfMockLLMService struct {
 	triageFn func(ctx context.Context, content string, history []*schema.Message, retrievedQuestions []string, sender common.Sender) (*common.TriageResult, error)
@@ -313,6 +316,51 @@ func TestWorkflow_FetchHistoryErrorsAndFallback(t *testing.T) {
 			t.Fatalf("expected reply action, got %+v", out)
 		}
 	})
+
+	t.Run("剥离末尾重复的当前用户消息并透传UserMsgCached", func(t *testing.T) {
+		var gotTriageHistLen, gotReactHistLen int
+		svc := newTestWorkflowChatService(
+			&wfMockVectorService{},
+			&wfMockHistoryService{
+				getOrFetchFn: func(context.Context, string, func(context.Context) ([]*schema.Message, error), ...bool) ([]*schema.Message, error) {
+					return []*schema.Message{
+						schema.UserMessage("上一句"),
+						schema.AssistantMessage("上一句回复", nil),
+						schema.UserMessage("当前问题"),
+					}, nil
+				},
+			},
+			&wfMockLLMService{
+				triageFn: func(_ context.Context, _ string, h []*schema.Message, _ []string, _ common.Sender) (*common.TriageResult, error) {
+					gotTriageHistLen = len(h)
+					return &common.TriageResult{
+						Intent:  string(enum.TriageIntentBusiness),
+						Emotion: string(enum.TriageEmotionNeutral),
+						Urgency: string(enum.TriageUrgencyNormal),
+					}, nil
+				},
+				reactFn: func(_ context.Context, _ *common.ChatRequest, _ []dao.SearchResult, h []*schema.Message, _ common.Sender) (*common.LLMComplexResponse, []*schema.Message, error) {
+					gotReactHistLen = len(h)
+					return &common.LLMComplexResponse{Reply: "ok"}, nil, nil
+				},
+			},
+			true,
+		)
+
+		out, err := svc.executeWorkflow(context.Background(), WorkflowInput{
+			SessionID: "204",
+			Content:   "当前问题",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !out.UserMsgCached {
+			t.Fatal("expected out.UserMsgCached to be true")
+		}
+		if gotTriageHistLen != 2 || gotReactHistLen != 2 {
+			t.Fatalf("expected stripped history len 2, got triage=%d react=%d", gotTriageHistLen, gotReactHistLen)
+		}
+	})
 }
 
 func TestWorkflow_PrepareContextRules(t *testing.T) {
@@ -529,6 +577,14 @@ func TestWorkflow_TriageRouting(t *testing.T) {
 		{
 			name:           "分诊解析或局部超时异常降级继续走ReAct",
 			triageErr:      errors.New("json unmarshal failed"),
+			wantAction:     workflowActionReply,
+			wantReply:      "ReAct回答",
+			wantReset:      true,
+			wantReActCalls: 1,
+		},
+		{
+			name:           "分诊台自身超时(DeadlineExceeded)降级继续走ReAct",
+			triageErr:      context.DeadlineExceeded,
 			wantAction:     workflowActionReply,
 			wantReply:      "ReAct回答",
 			wantReset:      true,

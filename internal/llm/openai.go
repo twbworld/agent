@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -549,13 +551,41 @@ func (m *roleChatModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingCh
 }
 
 func wrapLLMError(ctx context.Context, err error) error {
-	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+	if err == nil {
+		return nil
+	}
+	// 上下文取消/超时或网络超时属于调用方预算或单次请求超时，不包装为 ErrLLMDown，以便上层（如分诊台）按需降级
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
+		return err
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 		return err
 	}
 	if errors.Is(err, ErrLLMDown) {
 		return err
 	}
+	// 客户端请求参数/能力不兼容等 4xx 错误（排除 401/403 鉴权与 429 限流）不视为服务彻底不可用
+	if isClientRequestError(err) {
+		return err
+	}
 	return fmt.Errorf("%w: %w", ErrLLMDown, err)
+}
+
+func isClientRequestError(err error) bool {
+	const marker = "status code: "
+	_, after, ok := strings.Cut(err.Error(), marker)
+	if !ok {
+		return false
+	}
+	codeStr := after
+	if idx := strings.IndexAny(after, ", \r\n"); idx != -1 {
+		codeStr = after[:idx]
+	}
+	code, convErr := strconv.Atoi(codeStr)
+	if convErr != nil {
+		return false
+	}
+	return code >= 400 && code < 500 && code != 401 && code != 403 && code != 429
 }
 
 // wrapThinkFilterStream 在流式输出中跨分片剥离 <think>...</think> 思考块

@@ -249,11 +249,16 @@ type mockHistoryService struct {
 }
 
 func (m *mockHistoryService) GetOrFetch(ctx context.Context, _ string, fetcher func(context.Context) ([]*schema.Message, error), _ ...bool) ([]*schema.Message, error) {
-	if m.fetchErr != nil {
-		return nil, m.fetchErr
+	m.mu.Lock()
+	fetchErr := m.fetchErr
+	hist := slices.Clone(m.history)
+	m.mu.Unlock()
+
+	if fetchErr != nil {
+		return nil, fetchErr
 	}
-	if m.history != nil {
-		return m.history, nil
+	if hist != nil {
+		return hist, nil
 	}
 	if fetcher != nil {
 		return fetcher(ctx)
@@ -266,6 +271,17 @@ func (m *mockHistoryService) Append(_ context.Context, _ string, messages ...*sc
 	defer m.mu.Unlock()
 	m.appended = append(m.appended, messages...)
 	return nil
+}
+
+func (m *mockHistoryService) AppendIfExists(_ context.Context, _ string, messages ...*schema.Message) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.history == nil {
+		return false, nil
+	}
+	m.history = append(m.history, messages...)
+	m.appended = append(m.appended, messages...)
+	return true, nil
 }
 
 func (m *mockHistoryService) Set(_ context.Context, _ string, history []*schema.Message) error {
@@ -516,7 +532,7 @@ func TestChatService_HandleMessage_GuardsAndPreemption(t *testing.T) {
 		setupChatTestEnv(t, rdb)
 
 		async := &mockAsyncService{}
-		hist := &mockHistoryService{}
+		hist := &mockHistoryService{history: []*schema.Message{}}
 		adapter := &mockChannelAdapter{}
 		svc := newTestChatService(async, nil, hist, nil, false)
 
@@ -641,6 +657,12 @@ func TestChatService_HandleMessage_GuardsAndPreemption(t *testing.T) {
 		if !slices.Equal(adapter.sentTexts, []string{"这是问题2的答案"}) {
 			t.Fatalf("期望仅发送问题2回复，实际: %v", adapter.sentTexts)
 		}
+		if len(hist.appended) != 3 ||
+			hist.appended[0].Content != "问题1" ||
+			hist.appended[1].Content != "问题2" ||
+			hist.appended[2].Content != "这是问题2的答案" {
+			t.Fatalf("期望连续消息完整保留 [问题1, 问题2, 这是问题2的答案]，实际: %+v", hist.appended)
+		}
 	})
 
 	t.Run("ConversationResolved取消活跃任务", func(t *testing.T) {
@@ -678,7 +700,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			SessionID: "601",
 			Status:    string(chatwoot.ConversationStatusOpen),
 			Content:   "你好",
-		}, &typingStarted)
+		}, false, &typingStarted)
 		async.Wait()
 
 		if len(adapter.sentTexts) != 0 || typingStarted {
@@ -697,7 +719,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 		global.CannedResponses.Unlock()
 
 		async := &mockAsyncService{}
-		hist := &mockHistoryService{}
+		hist := &mockHistoryService{history: []*schema.Message{}}
 		adapter := &mockChannelAdapter{}
 		svc := newTestChatService(async, nil, hist, nil, false)
 
@@ -706,7 +728,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			SessionID: "602",
 			Status:    string(chatwoot.ConversationStatusOpen),
 			Content:   "运费",
-		}, &typingStarted)
+		}, false, &typingStarted)
 		async.Wait()
 
 		if typingStarted || len(adapter.typingCalls) != 0 {
@@ -741,7 +763,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			SessionID: "603",
 			Status:    string(chatwoot.ConversationStatusOpen),
 			Content:   "什么时候发货",
-		}, &typingStarted)
+		}, false, &typingStarted)
 		async.Wait()
 
 		if !typingStarted {
@@ -775,7 +797,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			SessionID: "604",
 			Status:    string(chatwoot.ConversationStatusPending),
 			Content:   "怎么退款",
-		}, &typingStarted)
+		}, false, &typingStarted)
 		async.Wait()
 
 		if len(hist.appended) != 0 {
@@ -803,7 +825,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			},
 		}
 		svc := newTestChatService(async, &mockVectorService{}, &mockHistoryService{history: []*schema.Message{}}, llmOffTopic, true)
-		svc.processWorkflow(context.Background(), adapter, &channel.InboundMessage{SessionID: "701", Content: "写一段快排"}, new(bool))
+		svc.processWorkflow(context.Background(), adapter, &channel.InboundMessage{SessionID: "701", Content: "写一段快排"}, false, new(bool))
 		async.Wait()
 		if !slices.Equal(adapter.sentTexts, []string{string(enum.ReplyMsgOffTopic)}) {
 			t.Fatalf("期望回复无关话题引导语，实际: %v", adapter.sentTexts)
@@ -819,7 +841,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			},
 		}
 		svcReact := newTestChatService(async, &mockVectorService{}, hist, llmReact, true)
-		svcReact.processWorkflow(context.Background(), adapterReact, &channel.InboundMessage{SessionID: "702", Content: "查订单"}, new(bool))
+		svcReact.processWorkflow(context.Background(), adapterReact, &channel.InboundMessage{SessionID: "702", Content: "查订单"}, false, new(bool))
 		async.Wait()
 		if !slices.Equal(adapterReact.sentTexts, []string{"您的订单已发货"}) {
 			t.Fatalf("期望发送ReAct回复，实际: %v", adapterReact.sentTexts)
@@ -836,7 +858,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 			},
 		}
 		svcEmpty := newTestChatService(async, &mockVectorService{}, &mockHistoryService{history: []*schema.Message{}}, llmEmpty, true)
-		svcEmpty.processWorkflow(context.Background(), adapterEmpty, &channel.InboundMessage{SessionID: "703", Content: "复杂问题"}, new(bool))
+		svcEmpty.processWorkflow(context.Background(), adapterEmpty, &channel.InboundMessage{SessionID: "703", Content: "复杂问题"}, false, new(bool))
 		async.Wait()
 		if len(adapterEmpty.transfers) != 1 || !strings.HasPrefix(string(adapterEmpty.transfers[0].reason), string(enum.TransferToHuman5)) {
 			t.Fatalf("空回复应触发 TransferToHuman5 兜底转人工，实际: %+v", adapterEmpty.transfers)
@@ -845,7 +867,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 		// 4. 历史拉取失败中止本次响应，不误触发转人工
 		adapterHistErr := &mockChannelAdapter{}
 		svcHistErr := newTestChatService(async, &mockVectorService{}, &mockHistoryService{fetchErr: errors.New("chatwoot timeout")}, &mockLLMService{}, true)
-		svcHistErr.processWorkflow(context.Background(), adapterHistErr, &channel.InboundMessage{SessionID: "704", Content: "你好"}, new(bool))
+		svcHistErr.processWorkflow(context.Background(), adapterHistErr, &channel.InboundMessage{SessionID: "704", Content: "你好"}, false, new(bool))
 		async.Wait()
 		if len(adapterHistErr.transfers) != 0 || len(adapterHistErr.sentTexts) != 0 {
 			t.Fatal("获取历史记录失败时应静默中止，不回复也不转人工")
@@ -858,7 +880,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 				return nil, embedding.ErrEmbeddingDown
 			},
 		}, &mockHistoryService{history: []*schema.Message{}}, &mockLLMService{}, true)
-		svcEmbErr.processWorkflow(context.Background(), adapterEmbErr, &channel.InboundMessage{SessionID: "705", Content: "查商品"}, new(bool))
+		svcEmbErr.processWorkflow(context.Background(), adapterEmbErr, &channel.InboundMessage{SessionID: "705", Content: "查商品"}, false, new(bool))
 		async.Wait()
 		if len(adapterEmbErr.transfers) != 1 {
 			t.Fatalf("Embedding不可用应兜底转人工，实际: %+v", adapterEmbErr.transfers)
@@ -871,7 +893,7 @@ func TestChatService_ProcessWorkflow_Paths(t *testing.T) {
 				return nil, llm.ErrLLMDown
 			},
 		}, true)
-		svcLLMDown.processWorkflow(context.Background(), adapterLLMDown, &channel.InboundMessage{SessionID: "706", Content: "查商品"}, new(bool))
+		svcLLMDown.processWorkflow(context.Background(), adapterLLMDown, &channel.InboundMessage{SessionID: "706", Content: "查商品"}, false, new(bool))
 		async.Wait()
 		if len(adapterLLMDown.transfers) != 1 {
 			t.Fatalf("分诊台 ErrLLMDown 应兜底转人工，实际: %+v", adapterLLMDown.transfers)

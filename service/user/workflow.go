@@ -59,6 +59,7 @@ type WorkflowOutput struct {
 	TransferReply    string
 	UseWithoutCancel bool
 	ResetPending     bool
+	UserMsgCached    bool
 	Triage           *common.TriageResult
 }
 
@@ -67,9 +68,15 @@ type workflowState struct {
 	Input           WorkflowInput
 	VectorResults   []dao.SearchResult
 	History         []*schema.Message
+	UserMsgCached   bool
 	RefDocs         []dao.SearchResult
 	TriageQuestions []string
 	Triage          *common.TriageResult
+}
+
+type fetchHistoryOutput struct {
+	History       []*schema.Message
+	UserMsgCached bool
 }
 
 // buildWorkflowGraph 定义并编译 AI 客服主处理流程的有向无环图（DAG）。
@@ -233,9 +240,9 @@ func (s *chatService) runVectorSearchNode(ctx context.Context, in WorkflowInput)
 	return results, nil
 }
 
-func (s *chatService) runFetchHistoryNode(ctx context.Context, in WorkflowInput) ([]*schema.Message, error) {
+func (s *chatService) runFetchHistoryNode(ctx context.Context, in WorkflowInput) (fetchHistoryOutput, error) {
 	if s.history == nil {
-		return nil, nil
+		return fetchHistoryOutput{}, nil
 	}
 	fetcher := in.FetchHistory
 	if fetcher == nil {
@@ -246,16 +253,28 @@ func (s *chatService) runFetchHistoryNode(ctx context.Context, in WorkflowInput)
 	history, err := s.history.GetOrFetch(ctx, in.SessionID, fetcher)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, cmp.Or(ctx.Err(), err)
+			return fetchHistoryOutput{}, cmp.Or(ctx.Err(), err)
 		}
-		return nil, fmt.Errorf("%w: %w", errHistoryFetch, err)
+		return fetchHistoryOutput{}, fmt.Errorf("%w: %w", errHistoryFetch, err)
 	}
-	return history, nil
+
+	// 当前用户消息可能已由 handleMessage 预写或经由 FetchRemoteHistory 回源带出；
+	// 在内存中剥离末尾与当前输入一致的 User 消息，避免向 LLM 重复注入“用户最新输入”
+	var userMsgCached bool
+	if n := len(history); n > 0 && history[n-1] != nil && history[n-1].Role == schema.User && history[n-1].Content == in.Content {
+		userMsgCached = true
+		history = history[:n-1]
+	}
+	return fetchHistoryOutput{
+		History:       history,
+		UserMsgCached: userMsgCached,
+	}, nil
 }
 
 func (s *chatService) runPrepareContextNode(ctx context.Context, in map[string]any) (WorkflowOutput, error) {
 	vectorResults, _ := in[outputKeyVector].([]dao.SearchResult)
-	history, _ := in[outputKeyHistory].([]*schema.Message)
+	histOut, _ := in[outputKeyHistory].(fetchHistoryOutput)
+	history := histOut.History
 
 	var input WorkflowInput
 	if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
@@ -274,9 +293,10 @@ func (s *chatService) runPrepareContextNode(ctx context.Context, in map[string]a
 			global.Log.Debugf("会话 %s 向量相似度命中直接回答: %.4f", input.SessionID, vectorResults[0].Similarity)
 		}
 		return WorkflowOutput{
-			Action:       workflowActionReply,
-			Reply:        hitAnswer,
-			ResetPending: true,
+			Action:        workflowActionReply,
+			Reply:         hitAnswer,
+			ResetPending:  true,
+			UserMsgCached: histOut.UserMsgCached,
 		}, nil
 	}
 
@@ -327,6 +347,7 @@ func (s *chatService) runPrepareContextNode(ctx context.Context, in map[string]a
 	if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
 		st.VectorResults = vectorResults
 		st.History = history
+		st.UserMsgCached = histOut.UserMsgCached
 		st.RefDocs = refDocs
 		st.TriageQuestions = triageQuestions
 		return nil
@@ -343,12 +364,14 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 		history         []*schema.Message
 		refDocs         []dao.SearchResult
 		triageQuestions []string
+		userMsgCached   bool
 	)
 	if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
 		input = st.Input
 		history = st.History
 		refDocs = st.RefDocs
 		triageQuestions = st.TriageQuestions
+		userMsgCached = st.UserMsgCached
 		return nil
 	}); err != nil {
 		return WorkflowOutput{}, err
@@ -369,29 +392,31 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 	}
 
 	triage, err := s.llm.Triage(triageCtx, input.Content, triageHistory, triageQuestions, input.Sender)
-	if global.Log != nil {
-		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, llm.ErrLLMDown) {
-				global.Log.Warnf("会话 %s 分诊台降级跳过: %v", input.SessionID, err)
-			}
-		} else {
-			global.Log.Debugf("分诊台结果====%+v", triage)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return WorkflowOutput{Action: workflowActionAbort}, cmp.Or(ctx.Err(), err)
 		}
+		// 仅当上游主上下文已结束或全模型均报服务不可用(ErrLLMDown)时直接转人工；
+		// 分诊台自身超时(triageCtx DeadlineExceeded)、4xx请求错误或JSON解析异常则降级跳过分诊继续走 ReAct
+		if ctx.Err() != nil || errors.Is(err, llm.ErrLLMDown) {
+			return WorkflowOutput{
+				Action:           workflowActionTransfer,
+				TransferReason:   enum.TransferToHuman2,
+				TransferReply:    string(enum.ReplyMsgTransferError),
+				UseWithoutCancel: true,
+			}, nil
+		}
+		if global.Log != nil {
+			global.Log.Warnf("会话 %s 分诊台降级跳过: %v", input.SessionID, err)
+		}
+		return WorkflowOutput{Action: workflowActionContinue}, nil
 	}
 
-	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return WorkflowOutput{Action: workflowActionAbort}, cmp.Or(ctx.Err(), err)
-	}
-	if errors.Is(err, llm.ErrLLMDown) {
-		return WorkflowOutput{
-			Action:           workflowActionTransfer,
-			TransferReason:   enum.TransferToHuman2,
-			TransferReply:    string(enum.ReplyMsgTransferError),
-			UseWithoutCancel: true,
-		}, nil
+	if global.Log != nil {
+		global.Log.Debugf("分诊台结果====%+v", triage)
 	}
 
-	if err == nil && triage != nil {
+	if triage != nil {
 		if stateErr := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
 			st.Triage = triage
 			return nil
@@ -421,9 +446,10 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 			}, nil
 		case enum.TriageIntent(triage.Intent) == enum.TriageIntentOffTopic:
 			return WorkflowOutput{
-				Action: workflowActionReply,
-				Reply:  string(enum.ReplyMsgOffTopic),
-				Triage: triage,
+				Action:        workflowActionReply,
+				Reply:         string(enum.ReplyMsgOffTopic),
+				Triage:        triage,
+				UserMsgCached: userMsgCached,
 			}, nil
 		case triage.MatchedQuestionIndex > 0 && triage.MatchedQuestionIndex <= len(triageQuestions):
 			hitAnswer := refDocs[triage.MatchedQuestionIndex-1].Answer
@@ -431,10 +457,11 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 				global.Log.Debugf("[%s] 分诊台置信命中相关问题直接回答: [%s]", input.Content, hitAnswer)
 			}
 			return WorkflowOutput{
-				Action:       workflowActionReply,
-				Reply:        hitAnswer,
-				ResetPending: true,
-				Triage:       triage,
+				Action:        workflowActionReply,
+				Reply:         hitAnswer,
+				ResetPending:  true,
+				Triage:        triage,
+				UserMsgCached: userMsgCached,
 			}, nil
 		}
 	}
@@ -447,16 +474,18 @@ func (s *chatService) runTriageNode(ctx context.Context, _ WorkflowOutput) (Work
 
 func (s *chatService) runReActAgentNode(ctx context.Context, _ WorkflowOutput) (WorkflowOutput, error) {
 	var (
-		input   WorkflowInput
-		refDocs []dao.SearchResult
-		history []*schema.Message
-		triage  *common.TriageResult
+		input         WorkflowInput
+		refDocs       []dao.SearchResult
+		history       []*schema.Message
+		triage        *common.TriageResult
+		userMsgCached bool
 	)
 	if err := compose.ProcessState(ctx, func(_ context.Context, st *workflowState) error {
 		input = st.Input
 		refDocs = st.RefDocs
 		history = st.History
 		triage = st.Triage
+		userMsgCached = st.UserMsgCached
 		return nil
 	}); err != nil {
 		return WorkflowOutput{}, err
@@ -523,6 +552,7 @@ func (s *chatService) runReActAgentNode(ctx context.Context, _ WorkflowOutput) (
 		Reply:         llmResp.Reply,
 		Intermediates: intermediates,
 		ResetPending:  true,
+		UserMsgCached: userMsgCached,
 		Triage:        triage,
 	}, nil
 }

@@ -166,7 +166,7 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 		}
 	}
 
-	// 处理"人工客服"消息: 计入会话历史并刷新人工宽限期
+	//处理"人工客服"消息: 计入会话历史并刷新人工宽限期
 	if !msg.IsFromUser && !msg.IsFromBot && !msg.IsPrivate && msg.Content != "" {
 		s.activateHumanModeGracePeriod(context.Background(), msg.SessionID)
 
@@ -175,13 +175,7 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 			global.RedisClient.Del(context.Background(), fmt.Sprintf("%s%s", redis.KeyPrefixTransferGracePeriod, msg.SessionID))
 		}
 
-		if s.history != nil {
-			s.async.GoSafe(func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = s.history.Append(bgCtx, msg.SessionID, schema.AssistantMessage(msg.Content, nil))
-			})
-		}
+		s.appendHistoryIfExistsAsync(msg.SessionID, schema.AssistantMessage(msg.Content, nil))
 		return
 	}
 
@@ -193,6 +187,15 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 	// 消息内容为空且无附件时拦截，防止异常数据穿透
 	if strings.TrimSpace(msg.Content) == "" && !msg.HasAttachments {
 		return
+	}
+
+	// 在任务抢占与前置拦截之前，同步将用户消息持久化到已存在的 Redis 缓存中，
+	// 防止连续发消息取消旧协程或命中附件/超长/转人工/人工接管分支时丢失该条用户提问
+	var userMsgPersisted bool
+	if s.history != nil && strings.TrimSpace(msg.Content) != "" {
+		appendCtx, appendCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		userMsgPersisted, _ = s.history.AppendIfExists(appendCtx, msg.SessionID, schema.UserMessage(msg.Content))
+		appendCancel()
 	}
 
 	// 异步更新卡片和团队路由 (应对用户直接发消息并未触发webwidget事件的场景补漏)
@@ -252,12 +255,12 @@ func (s *chatService) handleMessage(adapter channel.Adapter, msg *channel.Inboun
 			cancel()
 		}()
 
-		s.processWorkflow(asyncCtx, adapter, msg, &typingStarted)
+		s.processWorkflow(asyncCtx, adapter, msg, userMsgPersisted, &typingStarted)
 	})
 }
 
 // processWorkflow 核心 Agent 对话编排流程（渠道前置守卫 -> Eino Graph -> 渠道后置输出与状态流转）
-func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage, typingStarted *bool) {
+func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapter, msg *channel.InboundMessage, userMsgPersisted bool, typingStarted *bool) {
 	defer func() {
 		if p := recover(); p != nil {
 			// 任务被主动取消时静默退出，避免脏日志
@@ -295,10 +298,14 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 		if isGracePeriodOverride {
 			s.resetSessionPendingAsync(adapter, msg.SessionID)
 		}
-		s.appendHistoryAsync(msg.SessionID,
-			schema.UserMessage(msg.Content),
-			schema.AssistantMessage(answer, nil),
-		)
+		if userMsgPersisted {
+			s.appendHistoryIfExistsAsync(msg.SessionID, schema.AssistantMessage(answer, nil))
+		} else {
+			s.appendHistoryIfExistsAsync(msg.SessionID,
+				schema.UserMessage(msg.Content),
+				schema.AssistantMessage(answer, nil),
+			)
+		}
 		return
 	}
 
@@ -360,13 +367,26 @@ func (s *chatService) processWorkflow(ctx context.Context, adapter channel.Adapt
 			s.resetSessionPendingAsync(adapter, msg.SessionID)
 		}
 
-		// 异步原子追加完整上下文至 Redis
+		// 异步原子追加上下文至 Redis（若当前用户消息尚未入缓存，则一并补齐）
 		toSave := make([]*schema.Message, 0, 2+len(out.Intermediates))
-		toSave = append(toSave, schema.UserMessage(msg.Content))
+		if !userMsgPersisted && !out.UserMsgCached {
+			toSave = append(toSave, schema.UserMessage(msg.Content))
+		}
 		toSave = append(toSave, out.Intermediates...)
 		toSave = append(toSave, schema.AssistantMessage(out.Reply, nil))
-		s.appendHistoryAsync(msg.SessionID, toSave...)
+		s.appendHistoryIfExistsAsync(msg.SessionID, toSave...)
 	}
+}
+
+func (s *chatService) appendHistoryIfExistsAsync(sessionID string, messages ...*schema.Message) {
+	if s.history == nil || len(messages) == 0 {
+		return
+	}
+	s.async.GoSafe(func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.history.AppendIfExists(bgCtx, sessionID, messages...)
+	})
 }
 
 // checkAndClaimSession 处理转人工宽限期与人工模式接管判定，返回 (是否命中转人工宽限期覆盖, 是否允许 AI 继续处理)

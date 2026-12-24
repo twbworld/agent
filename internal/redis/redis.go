@@ -51,6 +51,8 @@ type Service interface {
 	SetConversationHistory(ctx context.Context, conversationID uint, history []*schema.Message, ttl time.Duration) error
 	// 向Redis中指定会话的聊天记录追加一条或多条新消息，并重置过期时间
 	AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) error
+	// 仅当Redis中已存在该会话的历史缓存时追加消息（避免冷缓存时生成残缺记录阻断回源），返回是否实际写入
+	AppendToConversationHistoryIfExists(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) (bool, error)
 }
 
 type client struct {
@@ -166,15 +168,32 @@ func (c *client) SetConversationHistory(ctx context.Context, conversationID uint
 }
 
 func (c *client) AppendToConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) error {
+	_, err := c.appendConversationHistory(ctx, conversationID, ttl, false, newMessages...)
+	return err
+}
+
+func (c *client) AppendToConversationHistoryIfExists(ctx context.Context, conversationID uint, ttl time.Duration, newMessages ...*schema.Message) (bool, error) {
+	return c.appendConversationHistory(ctx, conversationID, ttl, true, newMessages...)
+}
+
+func (c *client) appendConversationHistory(ctx context.Context, conversationID uint, ttl time.Duration, onlyIfExists bool, newMessages ...*schema.Message) (bool, error) {
+	if len(newMessages) == 0 {
+		return false, nil
+	}
 	key := fmt.Sprintf("%s%d", KeyPrefixConversationHistory, conversationID)
 
-	// Watch 事务在并发冲突时返回 TxFailedErr，重试最多 3 次
+	// Watch + TxPipelined 在并发冲突时返回 TxFailedErr，重试最多 3 次
 	const maxRetries = 3
 	for range maxRetries {
+		var appended bool
 		err := c.rdb.Watch(ctx, func(tx *redis.Tx) error {
 			val, err := tx.Get(ctx, key).Result()
 			var history []*schema.Message
 			if err == redis.Nil {
+				if onlyIfExists {
+					appended = false
+					return nil
+				}
 				history = []*schema.Message{}
 			} else if err != nil {
 				return fmt.Errorf("从Redis获取聊天记录失败: %w", err)
@@ -190,7 +209,13 @@ func (c *client) AppendToConversationHistory(ctx context.Context, conversationID
 				return fmt.Errorf("序列化聊天记录失败: %w", err)
 			}
 
-			_, err = tx.Set(ctx, key, jsonBytes, ttl).Result()
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, key, jsonBytes, ttl)
+				return nil
+			})
+			if err == nil {
+				appended = true
+			}
 			return err
 		}, key)
 
@@ -198,9 +223,9 @@ func (c *client) AppendToConversationHistory(ctx context.Context, conversationID
 			continue // 事务冲突，重试
 		}
 		if err != nil {
-			return fmt.Errorf("追加聊天记录到Redis失败: %w", err)
+			return false, fmt.Errorf("追加聊天记录到Redis失败: %w", err)
 		}
-		return nil
+		return appended, nil
 	}
-	return fmt.Errorf("追加聊天记录到Redis失败: 事务冲突重试%d次后仍失败", maxRetries)
+	return false, fmt.Errorf("追加聊天记录到Redis失败: 事务冲突重试%d次后仍失败", maxRetries)
 }

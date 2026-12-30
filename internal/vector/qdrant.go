@@ -35,6 +35,25 @@ func stringToUUID(s string) *qdrant.PointId {
 	return qdrant.NewID(deterministicUUID(s))
 }
 
+func newQdrantExclusionFilter(ids []string) *qdrant.Filter {
+	pointIDs := make([]*qdrant.PointId, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		pointIDs = append(pointIDs, stringToUUID(id))
+	}
+	if len(pointIDs) == 0 {
+		return nil
+	}
+	return &qdrant.Filter{MustNot: []*qdrant.Condition{qdrant.NewHasID(pointIDs...)}}
+}
+
 type qdrantClient struct {
 	client *qdrant.Client
 }
@@ -141,6 +160,7 @@ func (c *qdrantClient) Retriever(ctx context.Context, cfg RetrieverConfig) (eino
 		collection: cfg.Collection,
 		topK:       topK,
 		threshold:  threshold,
+		filter:     newQdrantExclusionFilter(cfg.ExcludeIDs),
 		inner:      ret,
 	}, nil
 }
@@ -289,6 +309,7 @@ type qdrantRetriever struct {
 	collection string
 	topK       int
 	threshold  float64
+	filter     *qdrant.Filter
 	inner      einoretriever.Retriever
 }
 
@@ -303,6 +324,10 @@ func (q *qdrantRetriever) IsCallbacksEnabled() bool {
 func (q *qdrantRetriever) Retrieve(ctx context.Context, query string, opts ...einoretriever.Option) ([]*schema.Document, error) {
 	if query == "" {
 		return nil, nil
+	}
+	if q.filter != nil {
+		// 前置默认过滤器，调用方仍可通过后续选项覆盖。
+		opts = append([]einoretriever.Option{qdrantretriever.WithFilter(q.filter)}, opts...)
 	}
 
 	commonOpts := einoretriever.GetCommonOptions(&einoretriever.Options{
@@ -344,9 +369,34 @@ func (q *qdrantRetriever) Retrieve(ctx context.Context, query string, opts ...ei
 				}
 				return nil, err
 			}
-			return docs, nil
+			return flattenQdrantMeta(docs), nil
 		},
 	)
+}
+
+// flattenQdrantMeta 将 Qdrant 检索结果的 metadata 嵌套结构拍平到文档顶层，
+// 便于上层按 VectorMetadataKeyAnswer 等键直接读取。
+func flattenQdrantMeta(docs []*schema.Document) []*schema.Document {
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		raw, ok := doc.MetaData[payloadKeyMeta]
+		if !ok {
+			continue
+		}
+		valueMap, ok := raw.(map[string]*qdrant.Value)
+		if !ok {
+			continue
+		}
+		for key, value := range qdrant.ValueMapToMap(valueMap) {
+			if _, exists := doc.MetaData[key]; !exists {
+				doc.MetaData[key] = value
+			}
+		}
+		delete(doc.MetaData, payloadKeyMeta)
+	}
+	return docs
 }
 
 // resolveVectorDim 解析集合向量维度：优先使用显式配置，其次复用已有集合维度，最后通过一次探测获取

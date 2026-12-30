@@ -21,6 +21,9 @@ import (
 // 用于区分不同来源的文档，便于管理和识别
 const CannedResponseVectorIDPrefix = "cw_canned_"
 
+// ErrVectorUnavailable 表示向量数据库或向量模型未初始化。
+var ErrVectorUnavailable = errors.New("向量服务未初始化")
+
 // 向量数据库中元数据的键名
 const (
 	VectorMetadataKeyQuestion = "question"
@@ -132,6 +135,10 @@ func (d *VectorDB) PruneStale(ctx context.Context, activeIDs []string) (int, err
 
 // Retriever 构造绑定默认集合与阈值参数的 Eino Retriever 组件
 func (d *VectorDB) Retriever(ctx context.Context, limit int64, scoreThreshold float32) (einoretriever.Retriever, error) {
+	return d.retriever(ctx, limit, scoreThreshold, nil)
+}
+
+func (d *VectorDB) retriever(ctx context.Context, limit int64, scoreThreshold float32, excludeIDs []string) (einoretriever.Retriever, error) {
 	if global.VectorDB == nil || global.EmbeddingService == nil {
 		return nil, sql.ErrNoRows
 	}
@@ -149,6 +156,7 @@ func (d *VectorDB) Retriever(ctx context.Context, limit int64, scoreThreshold fl
 		Embedder:       global.EmbeddingService,
 		TopK:           int(limit),
 		ScoreThreshold: new(threshold),
+		ExcludeIDs:     excludeIDs,
 	})
 }
 
@@ -206,7 +214,23 @@ func (d *VectorDB) ParseDocuments(docs []*schema.Document) ([]SearchResult, erro
 
 // Search 根据查询文本从向量数据库中获取最相似的内容
 func (d *VectorDB) Search(ctx context.Context, query string, limit int64, scoreThreshold float32) ([]SearchResult, error) {
-	ret, err := d.Retriever(ctx, limit, scoreThreshold)
+	return d.search(ctx, query, limit, scoreThreshold, nil)
+}
+
+// SearchExcludingIDs 检索时在服务端排除指定向量，用于知识条目更新前忽略自身旧向量。
+func (d *VectorDB) SearchExcludingIDs(ctx context.Context, query string, limit int64, scoreThreshold float32, excludeIDs []string) ([]SearchResult, error) {
+	if global.VectorDB == nil || global.EmbeddingService == nil {
+		return nil, ErrVectorUnavailable
+	}
+	results, err := d.search(ctx, query, limit, scoreThreshold, excludeIDs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return results, err
+}
+
+func (d *VectorDB) search(ctx context.Context, query string, limit int64, scoreThreshold float32, excludeIDs []string) ([]SearchResult, error) {
+	ret, err := d.retriever(ctx, limit, scoreThreshold, excludeIDs)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, err

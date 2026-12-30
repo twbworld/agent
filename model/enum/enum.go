@@ -26,9 +26,10 @@ const (
 type ResCode int8
 
 const (
-	SuccessCode   ResCode = 0
-	ErrorCode     ResCode = 1
-	AuthErrorCode ResCode = 2
+	SuccessCode       ResCode = 0
+	ErrorCode         ResCode = 1
+	AuthErrorCode     ResCode = 2
+	ConflictErrorCode ResCode = 3
 )
 
 const (

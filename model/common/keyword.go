@@ -1,5 +1,10 @@
 package common
 
+import (
+	"fmt"
+	"strings"
+)
+
 // Question 代表与知识库条目关联的单个关键字/问题
 type Question struct {
 	ID       int    `json:"id"`                          // 原始 Chatwoot 预设回复 ID
@@ -21,6 +26,50 @@ type UpsertKnowledgeItemRequest struct {
 	ID        string      `json:"id"`
 	Answer    string      `json:"answer" binding:"required"`
 	Questions []*Question `json:"questions" binding:"required,min=1,dive"`
+}
+
+const (
+	// KnowledgeConflictSemantic 表示与已有知识条目的语义冲突。
+	KnowledgeConflictSemantic = "semantic"
+	// KnowledgeConflictDuplicate 表示本次提交中的重复语义问题。
+	KnowledgeConflictDuplicate = "duplicate"
+)
+
+// KnowledgeConflict 描述一个可定位到具体问题和知识条目的冲突。
+type KnowledgeConflict struct {
+	Kind             string  `json:"kind"`
+	Question         string  `json:"question"`
+	ExistingQuestion string  `json:"existing_question"`
+	ExistingItemID   string  `json:"existing_item_id,omitempty"`
+	ExistingAnswer   string  `json:"existing_answer"`
+	SourceID         int64   `json:"source_id,omitempty"`
+	Similarity       float32 `json:"similarity"`
+	Threshold        float32 `json:"threshold"`
+}
+
+// KnowledgeConflictError 聚合入库前发现的知识冲突。
+type KnowledgeConflictError struct {
+	Conflicts []KnowledgeConflict
+}
+
+func (e *KnowledgeConflictError) Error() string {
+	if e == nil || len(e.Conflicts) == 0 {
+		return "知识条目存在冲突，已阻止入库"
+	}
+
+	details := make([]string, 0, min(len(e.Conflicts), 3))
+	for _, conflict := range e.Conflicts {
+		if conflict.Kind == KnowledgeConflictDuplicate {
+			details = append(details, fmt.Sprintf("问题“%s”在本次提交中重复", conflict.Question))
+		} else {
+			details = append(details, fmt.Sprintf("问题“%s”与条目 %s 的问题“%s”相似度为 %.4f（阈值 %.4f）",
+				conflict.Question, conflict.ExistingItemID, conflict.ExistingQuestion, conflict.Similarity, conflict.Threshold))
+		}
+		if len(details) == 3 {
+			break
+		}
+	}
+	return fmt.Sprintf("检测到 %d 个知识冲突，已阻止入库：%s", len(e.Conflicts), strings.Join(details, "；"))
 }
 
 // GenerateQuestionRequest 是 AI 问题生成助手的请求体。

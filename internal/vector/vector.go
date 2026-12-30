@@ -43,6 +43,8 @@ type RetrieverConfig struct {
 	Embedder       einoembedding.Embedder
 	TopK           int
 	ScoreThreshold *float64
+	// ExcludeIDs 在检索阶段排除指定业务点 ID，避免更新时命中自身旧向量。
+	ExcludeIDs []string
 }
 
 // Validate 校验 Retriever 构造参数

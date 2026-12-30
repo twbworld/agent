@@ -423,6 +423,12 @@ func handleConfig(c *config.Config) {
 	c.Ai.MaxReActRounds = cmp.Or(c.Ai.MaxReActRounds, new(uint(5)))
 	c.Ai.KeywordSyncInterval = cmp.Or(c.Ai.KeywordSyncInterval, new(uint(300)))
 	c.Ai.KeywordReloadDebounce = cmp.Or(c.Ai.KeywordReloadDebounce, new(uint(600)))
+	if c.Ai.KeywordConflictThreshold == nil {
+		c.Ai.KeywordConflictThreshold = new(float32(0.92))
+	} else if *c.Ai.KeywordConflictThreshold < 0 || *c.Ai.KeywordConflictThreshold > 1 {
+		*c.Ai.KeywordConflictThreshold = 0.92
+	}
+	c.Ai.KeywordConflictFailOpen = cmp.Or(c.Ai.KeywordConflictFailOpen, new(true))
 	c.Ai.HistoryMaxAge = cmp.Or(c.Ai.HistoryMaxAge, new(int64(86400)))
 	if c.Ai.TransferMsgCooldown == 0 {
 		c.Ai.TransferMsgCooldown = 300

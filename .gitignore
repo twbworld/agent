@@ -74,6 +74,7 @@ ehthumbs_vista.db
 tmp/
 *.db*
 repomix-output.xml
+/.dsh-prompt-setting
 
 
 /worktree*/

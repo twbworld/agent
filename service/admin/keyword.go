@@ -39,11 +39,12 @@ type KeywordService interface {
 }
 
 type keywordService struct {
-	taskManager    *task.Manager
-	async          serviceCommon.AsyncService
-	prompts        llm.PromptManager
-	questionSchema *jsonschema.Schema
-	questionRunner *llm.StructuredRunner[common.GenerateQuestionResponse]
+	taskManager      *task.Manager
+	async            serviceCommon.AsyncService
+	prompts          llm.PromptManager
+	conflictSearcher knowledgeConflictSearcher
+	questionSchema   *jsonschema.Schema
+	questionRunner   *llm.StructuredRunner[common.GenerateQuestionResponse]
 }
 
 // NewKeywordService 创建 KeywordService 实例。
@@ -56,10 +57,11 @@ func NewKeywordService(tm *task.Manager, async serviceCommon.AsyncService, promp
 		ParseFrom: schema.MessageParseFromContent,
 	})
 	return &keywordService{
-		taskManager:    tm,
-		async:          async,
-		prompts:        prompts,
-		questionSchema: r.Reflect(&common.GenerateQuestionResponse{}),
+		taskManager:      tm,
+		async:            async,
+		prompts:          prompts,
+		conflictSearcher: &dao.VectorDB{},
+		questionSchema:   r.Reflect(&common.GenerateQuestionResponse{}),
 		questionRunner: llm.NewStructuredRunner(
 			enum.LLMRoleSummary,
 			questionParser,
@@ -144,29 +146,42 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 	if global.ChatwootService == nil {
 		return errors.New("chatwoot 服务未初始化")
 	}
+	if req == nil {
+		return errors.New("请求不能为空")
+	}
 
 	const maxQuestionsPerItem = 20
 	if len(req.Questions) > maxQuestionsPerItem {
 		return fmt.Errorf("每个知识条目最多只能关联 %d 个问题", maxQuestionsPerItem)
 	}
 
-	// 1. 对于更新操作，先删除 Chatwoot 上的旧条目
+	// 1. 更新前读取旧条目，并在任何写入前完成冲突校验
+	var oldResponses []chatwoot.CannedResponse
 	if req.ID != "" {
-		deletedResponses, err := s.findAndDeleteByGroupID(ctx, req.ID)
+		var err error
+		oldResponses, err = s.findByGroupID(ctx, req.ID)
 		if err != nil {
+			return fmt.Errorf("更新时获取旧条目失败: %w", err)
+		}
+	}
+	if err := s.validateKnowledgeConflicts(ctx, req, oldResponses); err != nil {
+		return err
+	}
+
+	// 2. 校验通过后，才删除 Chatwoot 上的旧条目
+	if len(oldResponses) > 0 {
+		if err := s.deleteResponses(ctx, oldResponses); err != nil {
 			return fmt.Errorf("更新时删除旧条目失败: %w", err)
 		}
 		// 异步执行旧条目的缓存清理
-		if len(deletedResponses) > 0 {
-			s.async.GoSafe(func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				s.purgeLocalCaches(bgCtx, deletedResponses)
-			})
-		}
+		s.async.GoSafe(func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			s.purgeLocalCaches(bgCtx, oldResponses)
+		})
 	}
 
-	// 2. 并发地在 Chatwoot 中创建所有新条目，并收集创建成功的结果
+	// 3. 并发地在 Chatwoot 中创建所有新条目，并收集创建成功的结果
 	var createdResponses []chatwoot.CannedResponse
 	var mu sync.Mutex
 	g, gCtx := errgroup.WithContext(ctx)
@@ -190,7 +205,7 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 		return err
 	}
 
-	// 3. 对刚刚创建的条目执行“实时精准更新”
+	// 4. 对刚刚创建的条目执行“实时精准更新”
 	if len(createdResponses) > 0 {
 		s.async.GoSafe(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -201,7 +216,7 @@ func (s *keywordService) UpsertItem(ctx context.Context, req *common.UpsertKnowl
 		})
 	}
 
-	// 4. 调度一个延迟后的“延迟重同步校准”任务
+	// 5. 调度一个延迟后的“延迟重同步校准”任务
 	var debounceDelay time.Duration
 	if cfg := global.Config(); cfg != nil && cfg.Ai.KeywordReloadDebounce != nil {
 		debounceDelay = time.Duration(*cfg.Ai.KeywordReloadDebounce) * time.Second
@@ -278,6 +293,17 @@ func (s *keywordService) ForceSync(ctx context.Context) error {
 
 // findAndDeleteByGroupID 根据分组 ID 查找并删除所有关联的预设回复，并返回被删除的条目列表。
 func (s *keywordService) findAndDeleteByGroupID(ctx context.Context, groupID string) ([]chatwoot.CannedResponse, error) {
+	responses, err := s.findByGroupID(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.deleteResponses(ctx, responses); err != nil {
+		return nil, err
+	}
+	return responses, nil
+}
+
+func (s *keywordService) findByGroupID(ctx context.Context, groupID string) ([]chatwoot.CannedResponse, error) {
 	if global.ChatwootService == nil {
 		return nil, errors.New("chatwoot 服务未初始化")
 	}
@@ -293,23 +319,18 @@ func (s *keywordService) findAndDeleteByGroupID(ctx context.Context, groupID str
 		}
 	}
 
-	if len(responsesToDelete) == 0 {
-		return nil, nil
-	}
+	return responsesToDelete, nil
+}
 
+func (s *keywordService) deleteResponses(ctx context.Context, responses []chatwoot.CannedResponse) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(10)
-	for _, resp := range responsesToDelete {
+	for _, resp := range responses {
 		g.Go(func() error {
 			return global.ChatwootService.DeleteCannedResponse(gCtx, resp.Id)
 		})
 	}
-
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-
-	return responsesToDelete, nil
+	return g.Wait()
 }
 
 // purgeLocalCaches 对内存、Redis 和 VectorDB 进行精准的缓存清理。

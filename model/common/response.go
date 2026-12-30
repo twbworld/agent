@@ -60,6 +60,12 @@ func Fail(ctx *gin.Context, message string) {
 	ctx.JSON(http.StatusOK, resp.WithData(map[string]any{}))
 }
 
+// FailConflict 返回知识冲突及可供前端定位的明细。
+func FailConflict(ctx *gin.Context, message string, conflicts []KnowledgeConflict) {
+	resp := &Response{Code: enum.ConflictErrorCode, Msg: enum.Msg(message)}
+	ctx.JSON(http.StatusOK, resp.WithData(map[string]any{"conflicts": conflicts}))
+}
+
 func FailWs(c chan *Response, message string) {
 	resp := &Response{Code: enum.ErrorCode, Msg: enum.Msg(message)}
 	c <- resp.WithData(map[string]any{})

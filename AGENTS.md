@@ -35,7 +35,7 @@
 ### 2.2 并发安全
 
 - **协程控制与恢复**：推荐使用 `errgroup` 统一管控协程；裸 `go` 协程内部必须配备 `defer/recover` 防御 panic 导致主进程崩溃。
-- **sync使用**：善用sync, 读多写少用`RWMutex`控临界区，`OnceValue(s)`做懒加载，`sync.Pool + clear()` 减 GC。
+- **sync使用**：善用sync, 读多写少用`RWMutex`控临界区，`OnceValue()`做懒加载，`sync.Pool + clear()` 减 GC。
 
 ### 2.3 架构、测试与设计模式
 

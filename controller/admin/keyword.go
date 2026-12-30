@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,11 @@ func (k *KeywordApi) UpsertItem(c *gin.Context) {
 	}
 
 	if err := service.Admin.KeywordService.UpsertItem(c.Request.Context(), &req); err != nil {
+		var conflictErr *common.KnowledgeConflictError
+		if errors.As(err, &conflictErr) {
+			common.FailConflict(c, err.Error(), conflictErr.Conflicts)
+			return
+		}
 		common.Fail(c, err.Error())
 		return
 	}

@@ -118,6 +118,10 @@ ai:
   vector_multi_query_max_queries: 3
   # 多查询改写阶段独立超时时间(秒)(默认3，超时平滑降级为原始query检索)
   vector_rewrite_timeout: 3
+  # 跨条目语义冲突的最低相似度(0-1，默认0.92，0表示关闭校验，需按向量模型实测调整)
+  keyword_conflict_threshold: 0.92
+  # 向量服务未启用或校验异常时是否放行(默认true；false 表示校验不可用即阻止入库)
+  keyword_conflict_fail_open: true
   # 为分诊台提供向量搜索结果作为上下文时，取最相关的前N个问题(预设回复)
   triage_context_questions: 2
   # 人工模式宽限期(秒); 当一个会话被人工客服处理后，在该宽限期内，AI不会主动介入。宽限期过后，AI会重新接管会话。

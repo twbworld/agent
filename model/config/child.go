@@ -142,6 +142,10 @@ type Ai struct {
 	KeywordSyncInterval *uint `mapstructure:"keyword_sync_interval" json:"keyword_sync_interval" yaml:"keyword_sync_interval"`
 	// 修改知识库后，触发自动重载的防抖延迟时间(秒)(Env: AI_KEYWORD_RELOAD_DEBOUNCE)
 	KeywordReloadDebounce *uint `mapstructure:"keyword_reload_debounce" json:"keyword_reload_debounce" yaml:"keyword_reload_debounce"`
+	// 跨条目语义冲突的最低相似度(0-1，默认0.92；0表示关闭校验)
+	KeywordConflictThreshold *float32 `mapstructure:"keyword_conflict_threshold" json:"keyword_conflict_threshold" yaml:"keyword_conflict_threshold"`
+	// 向量服务不可用时是否放行(默认true；false 表示校验不可用即阻止入库)
+	KeywordConflictFailOpen *bool `mapstructure:"keyword_conflict_fail_open" json:"keyword_conflict_fail_open" yaml:"keyword_conflict_fail_open"`
 	// 历史消息最大保留时间(秒), 超过此时间的消息将被过滤(默认86400)(Env: AI_HISTORY_MAX_AGE)
 	HistoryMaxAge *int64 `mapstructure:"history_max_age" json:"history_max_age" yaml:"history_max_age"`
 	// 转人工提示消息的冷却时间(秒), 避免频繁发送转人工提示(默认300)(Env: AI_TRANSFER_MSG_COOLDOWN)
